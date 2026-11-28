@@ -50,11 +50,11 @@ crypto provider behind both rustls stacks, `aws-lc-rs`, builds its C sources
 with it. On Linux it needs nothing more — no CMake — and on Windows rustls
 turns on aws-lc's prebuilt NASM objects, so NASM need not be installed either.
 
-`Cargo.toml` declares `rust-version = "1.100"`, the minimum toolchain this
-crate is built and tested against. It tracks the latest stable Rust rather
-than the lowest version the dependency graph would allow, so that Cargo's
-MSRV-aware resolver keeps the lock file on current dependency releases; the
-comment above that field explains the trade-off.
+The minimum supported Rust version is **1.85**, the oldest the 2024 edition
+allows; CI builds and runs the whole test suite on it. You do not need to pin
+anything for it: on an older-but-supported toolchain, Cargo's MSRV-aware
+resolver picks the newest release of each dependency that still builds there.
+This repository itself develops on the latest stable Rust (see `mise.toml`).
 
 This is a standalone crate, not a workspace member. To work against an
 unreleased change, depend on a checkout or on git:

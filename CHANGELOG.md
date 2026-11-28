@@ -187,10 +187,6 @@ the 1.0 names are gone, and the table below maps every one of them.
   names every field stops compiling: end it with `..UploadRequest::default()`,
   which also keeps it compiling the next time the contract grows. Leave both
   fields empty unless the upload restores a file's dates (see *Added*).
-- **The minimum supported Rust version is raised from 1.88 to 1.100**, the
-  latest stable. Edition 2024 makes Cargo's resolver MSRV-aware, so a 1.88
-  floor was holding this crate's own lock file on older releases of its
-  dependencies. A consumer on an older toolchain must upgrade, or stay on 1.x.
 - **`reqwest` 0.12 → 0.13.** `auth::fetch_token` and `auth::TokenManager::new`
   take a `reqwest::Client`, so a caller who builds their own must build it from
   `reqwest` 0.13. `RociaDbBuilder::build` is unaffected: it builds its own.
@@ -472,7 +468,7 @@ the 1.0 names are gone, and the table below maps every one of them.
   per-RPC failures, per-RPC delays and a recorder of every request and its
   `authorization` header.
 - `.github/workflows/ci.yml`: formatting, Clippy, tests, a documentation
-  build with `RUSTDOCFLAGS="-D warnings"`, an MSRV job on Rust 1.100, and a
+  build with `RUSTDOCFLAGS="-D warnings"`, an MSRV job on Rust 1.85, and a
   `cargo deny` job.
 - `deny.toml`: RustSec advisories, a permissive-only licence allow-list,
   duplicate and wildcard bans as warnings, and crates.io as the only allowed
@@ -532,9 +528,19 @@ the 1.0 names are gone, and the table below maps every one of them.
 - `README.md` is rewritten for the 2.0 API and cut from 1 159 lines to a
   quick start plus the conventions that apply everywhere; the reference
   material moved to `docs/`.
-- The `rust-version` field now carries a comment explaining why it tracks the
-  latest stable Rust (see *Breaking*), and CI checks it against the committed
-  `Cargo.lock`. `mise.toml` pins the same toolchain.
+- **The minimum supported Rust version is lowered from 1.88 to 1.85**, the
+  oldest the 2024 edition allows, so the crate builds on every toolchain from
+  February 2025 on. A consumer needs to do nothing: their own MSRV-aware
+  resolver picks the newest release of each dependency that builds on their
+  toolchain. The floor is measured, not declared: CI re-resolves the
+  dependencies for 1.85 and runs the whole test suite on it. `u32::is_multiple_of`
+  (stable from 1.87) gave way to `%` in the leap-year check, and the `tonic`,
+  `reqwest` and `sha2` requirements stay at the lowest release that works
+  (`0.14.2`, `0.13`, `0.11`), since tonic 0.14.6+ and sha2 0.11.1+ need 1.88.
+  This repository's own `Cargo.lock` is not held back by the lower floor:
+  `.cargo/config.toml` lets `cargo update` take the newest release of
+  everything, and the development toolchain in `mise.toml` is the latest
+  stable.
 - `sha2` 0.10 → 0.11 and, at build time, `protox` 0.9 → 0.10. Neither appears
   in a public signature; the `sha2` example in `docs/files.md` is unchanged and
   compiles against 0.11.

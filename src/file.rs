@@ -514,7 +514,9 @@ fn parse_offset(rest: &[u8]) -> std::result::Result<i64, &'static str> {
 /// Whether `year` is a leap year in the proleptic Gregorian calendar: every
 /// fourth year, except centuries, except every fourth century.
 fn is_leap_year(year: u32) -> bool {
-    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+    // `%` rather than `u32::is_multiple_of`, which is stable only from Rust
+    // 1.87 — above this crate's `rust-version`.
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 /// How many days `month` has in `year`, or zero for a month number that does
