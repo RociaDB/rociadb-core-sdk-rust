@@ -181,9 +181,44 @@ the 1.0 names are gone, and the table below maps every one of them.
   `rt-multi-thread`, which moved to `[dev-dependencies]`. A consumer that
   relied on this crate enabling `rt-multi-thread` for them — through Cargo's
   feature unification — must now enable it on their own `tokio` dependency.
+- **`UploadRequest` gains `created_at` and `updated_at`**, from the
+  rocia-db 1.0.0 contract the `.proto` is now synced with. It is the
+  generated message `upload_file_stream` takes, so a struct literal that
+  names every field stops compiling: end it with `..UploadRequest::default()`,
+  which also keeps it compiling the next time the contract grows. Leave both
+  fields empty unless the upload restores a file's dates (see *Added*).
 
 ### Added
 
+- **Compatibility with rocia-db 1.0.0.** `proto/upstream/v1/upstream.proto`
+  is a byte-for-byte copy of the server's `proto/rocia/v1/rocia.proto` at
+  `v1.0.0`, which adds two things to the contract; both are now reachable.
+- **`DocumentPage::ids`**: the id each document on a `list_documents`,
+  `search_documents` or `query_documents` page is stored under, `ids[i]`
+  naming `items[i]`. The id lives in the document's key, not its body, so
+  this is the only way to learn it for a document whose JSON does not carry
+  it. Empty from a server older than 1.0.0, which does not send it; any
+  other length that does not match `items` is refused as
+  `RociaDbError::Decode` rather than mispaired.
+- **`FileUploadOptions::with_timestamps` and
+  `FileStreamUploadOptions::with_timestamps`**, with the `created_at` /
+  `updated_at` fields they set: record the dates a file had elsewhere — a
+  restore, a copy between installations — instead of the time of the
+  upload. Leave them unset for a new file. The server stores them as written
+  and `stat_file` returns them unchanged; it refuses a value that is not
+  RFC 3339, one without the other, or a `created_at` later than
+  `updated_at`, with `INVALID_ARGUMENT` before any chunk is written. A server
+  older than 1.0.0 ignores both silently. `impl From<FileTimestamp> for
+  String` lets a `FileMetadata` from `stat_file` feed them directly.
+- **The 1.0.0 `reason` values are documented**, on `RociaDbError::reason`
+  and in `docs/errors-and-retries.md`: `tenant_purging`,
+  `installation_purging` and `installation_purged` (`FAILED_PRECONDITION`),
+  `storage_quota_exceeded` and `disk_full` (`RESOURCE_EXHAUSTED`), and
+  `write_timeout`, `storage_unavailable` and `purge_marks_stale`
+  (`UNAVAILABLE`), with which of them to replay. `RetryPolicy`'s
+  `with_retry_unavailable` documentation now says that a server-side
+  `UNAVAILABLE` can follow a write that landed, which is why it only suits
+  writes with a caller-supplied `request_id`.
 - **`RociaDbBuilder::max_decoding_message_size`**, which lifts tonic's 4 MiB
   ceiling on a single decoded message. That ceiling was previously unreachable
   from the public API — `build_with_channel` does not help, because the limit

@@ -258,6 +258,7 @@ async fn upload_file_stream_passes_a_caller_built_stream_through_unchanged() {
                 checksum: sha256(&bytes).to_vec(),
                 chunk: bytes[..1000].to_vec(),
                 request_id: "hand-built-key".to_string(),
+                ..UploadRequest::default()
             },
             UploadRequest {
                 chunk: bytes[1000..].to_vec(),
@@ -303,6 +304,7 @@ async fn a_chunk_over_the_one_mebibyte_cap_is_rejected_by_the_server() {
             checksum: sha256(&oversized).to_vec(),
             chunk: oversized,
             request_id: String::new(),
+            ..UploadRequest::default()
         }]))
         .await
         .expect_err("a chunk over the cap must be refused");
@@ -328,6 +330,7 @@ async fn a_checksum_of_the_wrong_length_is_rejected_by_the_server() {
             checksum: vec![1, 2, 3],
             chunk: b"abc".to_vec(),
             request_id: String::new(),
+            ..UploadRequest::default()
         }]))
         .await
         .expect_err("a checksum that is not 32 bytes must be refused");
@@ -1441,4 +1444,103 @@ async fn list_buckets_and_list_files_page_over_what_was_uploaded() {
 /// [`RociaDbError::ChecksumMismatch`] renders.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A restore gives a file back the dates it had elsewhere: both travel on the
+/// first message, and `stat_file` returns them as written — on a replacement
+/// too, where the server would otherwise keep the first upload's `created_at`.
+#[tokio::test]
+async fn upload_timestamps_reach_the_wire_and_come_back_from_stat_as_written() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .upload_file(
+            TENANT,
+            BUCKET,
+            "restored.bin",
+            payload(64),
+            FileUploadOptions::new(),
+        )
+        .await
+        .expect("the first upload must succeed");
+
+    let created_at = "2024-01-01T00:00:00Z";
+    let updated_at = "2024-03-01T12:30:45.5+02:00";
+    client
+        .upload_file(
+            TENANT,
+            BUCKET,
+            "restored.bin",
+            payload(2 * ONE_MIB + 1),
+            FileUploadOptions::new().with_timestamps(created_at, updated_at),
+        )
+        .await
+        .expect("a dated upload must succeed");
+
+    let calls = server.calls_for("Upload");
+    let dated = calls.last().expect("the dated upload was recorded");
+    assert_eq!(dated.field("created_at"), created_at);
+    assert_eq!(dated.field("updated_at"), updated_at);
+    let undated = calls.first().expect("the first upload was recorded");
+    assert_eq!(
+        undated.field("created_at"),
+        "",
+        "an upload that sets no dates must leave them empty, for the server to stamp"
+    );
+
+    let metadata = client
+        .stat_file(TENANT, BUCKET, "restored.bin")
+        .await
+        .expect("stat must succeed");
+    assert_eq!(metadata.created_at.as_str(), created_at);
+    assert_eq!(metadata.updated_at.as_str(), updated_at);
+
+    // The same metadata feeds the next copy without reformatting anything.
+    let bytes = client
+        .download_file(TENANT, BUCKET, "restored.bin")
+        .await
+        .expect("the download must succeed");
+    let size = bytes.len() as u64;
+    let checksum = sha256(&bytes);
+    client
+        .upload_file_chunked(
+            TENANT,
+            BUCKET,
+            "copy.bin",
+            futures::stream::iter(vec![chunk(bytes)]),
+            FileStreamUploadOptions::new(size, checksum)
+                .with_timestamps(metadata.created_at, metadata.updated_at),
+        )
+        .await
+        .expect("a dated chunked upload must succeed");
+    let copy = client
+        .stat_file(TENANT, BUCKET, "copy.bin")
+        .await
+        .expect("stat must succeed");
+    assert_eq!(copy.created_at.as_str(), created_at);
+    assert_eq!(copy.updated_at.as_str(), updated_at);
+}
+
+/// The options' fields are public, so a caller can set one date without the
+/// other; the server refuses that, and the SDK passes the refusal through
+/// rather than stamping or guessing the missing half.
+#[tokio::test]
+async fn an_upload_with_one_date_and_not_the_other_is_refused_by_the_server() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let mut options = FileUploadOptions::new();
+    options.created_at = Some("2024-01-01T00:00:00Z".to_string());
+
+    let error = client
+        .upload_file(TENANT, BUCKET, "half-dated.bin", payload(16), options)
+        .await
+        .expect_err("one date without the other must be refused");
+    assert_eq!(error.code(), Some(Code::InvalidArgument));
+    assert!(
+        client
+            .stat_file(TENANT, BUCKET, "half-dated.bin")
+            .await
+            .expect_err("a refused upload publishes nothing")
+            .is_not_found()
+    );
 }

@@ -16,11 +16,12 @@
 //!
 //! The store is a set of `BTreeMap`s behind one `Mutex`, and it reproduces
 //! the parts of the server's contract the SDK actually depends on: cursor
-//! pagination over a sorted key order, `total_count` on the three document
-//! listings, the `(from, label, to)` edge uniqueness rule, idempotent
+//! pagination over a sorted key order, `total_count` and `ids` on the three
+//! document listings, the `(from, label, to)` edge uniqueness rule, idempotent
 //! deletes, the 1 MiB upload chunk cap, a 32-byte checksum length check that
 //! never looks at the bytes, `created_at` / `updated_at` as RFC 3339 instants
-//! that a replacement upload moves forward, the `reason` trailing metadata
+//! that a replacement upload moves forward unless the upload supplies its own
+//! (stored as written, and never parsed here), the `reason` trailing metadata
 //! the real server attaches to every error, and `request_id` deduplication
 //! across all seven write RPCs. It is not a RocksDB or a TiKV: no
 //! transactions, no indexes, no garbage collection, and nothing here proves
@@ -947,6 +948,23 @@ fn paginate<T>(
     Ok((items, next_cursor))
 }
 
+/// [`paginate`] for a document listing, keyed by document id: the page's
+/// ids, their JSON bodies in the same order, and the next cursor. The three
+/// document listings return both, `ids[i]` naming `json[i]`.
+#[allow(clippy::type_complexity)]
+fn paginate_documents(
+    documents: Vec<(String, Vec<u8>)>,
+    page: Option<pb::PageRequest>,
+) -> Result<(Vec<String>, Vec<Vec<u8>>, String), Status> {
+    let keyed = documents
+        .into_iter()
+        .map(|(id, json)| (id.clone(), (id, json)))
+        .collect();
+    let (entries, next_cursor) = paginate(keyed, page)?;
+    let (ids, json) = entries.into_iter().unzip();
+    Ok((ids, json, next_cursor))
+}
+
 fn page_response(next_cursor: String) -> Option<pb::PageResponse> {
     Some(pb::PageResponse { next_cursor })
 }
@@ -1095,11 +1113,12 @@ impl DocumentService for FakeService {
             })
             .unwrap_or_default();
         let total_count = matching.len() as u64;
-        let (json, next_cursor) = paginate(matching, request.page)?;
+        let (ids, json, next_cursor) = paginate_documents(matching, request.page)?;
         Ok(Response::new(pb::FindByFieldResponse {
             json,
             page: page_response(next_cursor),
             total_count,
+            ids,
         }))
     }
 
@@ -1121,11 +1140,12 @@ impl DocumentService for FakeService {
             })
             .unwrap_or_default();
         let total_count = documents.len() as u64;
-        let (json, next_cursor) = paginate(documents, request.page)?;
+        let (ids, json, next_cursor) = paginate_documents(documents, request.page)?;
         Ok(Response::new(pb::ListDocResponse {
             json,
             page: page_response(next_cursor),
             total_count,
+            ids,
         }))
     }
 
@@ -1178,11 +1198,12 @@ impl DocumentService for FakeService {
             });
         }
         let total_count = matching.len() as u64;
-        let (json, next_cursor) = paginate(matching, request.page)?;
+        let (ids, json, next_cursor) = paginate_documents(matching, request.page)?;
         Ok(Response::new(pb::QueryDocResponse {
             json,
             page: page_response(next_cursor),
             total_count,
+            ids,
         }))
     }
 
@@ -1512,6 +1533,14 @@ impl FileService for FakeService {
                 head.checksum.len()
             )));
         }
+        // The two dates come together or not at all. Unlike the real server,
+        // this fake does not parse them, so it cannot refuse one that is not
+        // RFC 3339 or that puts `created_at` after `updated_at`.
+        if head.created_at.is_empty() != head.updated_at.is_empty() {
+            return Err(invalid_argument(
+                "created_at and updated_at are given together, or not at all",
+            ));
+        }
         if bytes.len() as u64 != head.size_bytes {
             return Err(invalid_argument(format!(
                 "received {} bytes but size_bytes declared {}",
@@ -1542,10 +1571,18 @@ impl FileService for FakeService {
             .files
             .entry((head.tenant_id.clone(), head.bucket.clone()))
             .or_default();
-        let created_at = files
-            .get(&head.file_id)
-            .map(|existing| existing.created_at.clone())
-            .unwrap_or_else(|| now.clone());
+        // Caller-supplied dates are stored as written, on a replacement too;
+        // otherwise the fake stamps its clock and keeps a replaced file's
+        // `created_at`.
+        let (created_at, updated_at) = if head.created_at.is_empty() {
+            let created_at = files
+                .get(&head.file_id)
+                .map(|existing| existing.created_at.clone())
+                .unwrap_or_else(|| now.clone());
+            (created_at, now)
+        } else {
+            (head.created_at.clone(), head.updated_at.clone())
+        };
         files.insert(
             head.file_id.clone(),
             StoredFile {
@@ -1554,7 +1591,7 @@ impl FileService for FakeService {
                 content_type: head.content_type.clone(),
                 checksum: head.checksum.clone(),
                 created_at,
-                updated_at: now,
+                updated_at,
             },
         );
         state.mark_applied(marker);

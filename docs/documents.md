@@ -99,7 +99,8 @@ without its expected node as needing repair.
 ## Listing, searching and querying
 
 Three reads return a `DocumentPage<T>` (`items`, `next_cursor`,
-`total_count`) and follow the shared rules in [pagination](pagination.md).
+`total_count`, `ids`) and follow the shared rules in
+[pagination](pagination.md).
 
 ```rust,no_run
 use rociadb_sdk::{
@@ -148,6 +149,31 @@ expects is the server's contract, not the SDK's: `Eq` and `Contains` take
 one, `In` takes the set to match. Filters combine with logical **AND**, and
 results are always tie-broken by document id, so the ordering is total and
 stable across pages.
+
+### Which document is which: `ids`
+
+A document's id lives in its key, not in its body, so `ids[i]` is the id
+`items[i]` is stored under — the only way to learn it for a document whose
+JSON does not repeat it, or whose own `id` field names something else.
+Pair them with `zip`; the order is the page's, which for `query_documents`
+is the sort order. A server older than rocia-db 1.0.0 does not send them,
+and `ids` is then empty; from 1.0.0 on it always has the length of `items`.
+
+```rust,no_run
+# use rociadb_sdk::RociaDbBuilder;
+# use serde_json::Value;
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+let page = client
+    .list_documents::<Value>("tenant-1", "products", None, None)
+    .await?;
+for (id, document) in page.ids.iter().zip(&page.items) {
+    println!("{id}: {document}");
+}
+# Ok(())
+# }
+```
 
 ### What `total_count` costs
 

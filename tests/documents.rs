@@ -714,3 +714,76 @@ async fn a_zero_page_limit_is_rejected_before_the_request_is_sent() {
         "the client-side check must run before anything reaches the server"
     );
 }
+
+/// The id lives in a document's key, not in its body, so a listing that
+/// returned bodies alone left a caller no way to name a document whose JSON
+/// does not repeat it. All three document listings report it alongside, in
+/// page order — including the order a sort imposes.
+#[tokio::test]
+async fn the_three_document_listings_report_each_documents_id_even_when_its_body_omits_it() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    for (id, text) in [
+        ("note-a", "alpha"),
+        ("note-b", "bravo"),
+        ("note-c", "charlie"),
+    ] {
+        client
+            .put_document(
+                TENANT,
+                "notes",
+                id,
+                &json!({ "text": text, "kind": "memo" }),
+                DocumentWriteOptions::new(),
+            )
+            .await
+            .expect("the write must succeed");
+    }
+
+    let listed = client
+        .list_documents::<Value>(TENANT, "notes", Some(2), None)
+        .await
+        .expect("listing must succeed");
+    assert_eq!(listed.ids, vec!["note-a", "note-b"]);
+    assert_eq!(
+        listed.items[1]["text"], "bravo",
+        "ids[i] must name items[i]"
+    );
+
+    let searched = client
+        .search_documents::<Value, _>(TENANT, "notes", "kind", &"memo", None, None)
+        .await
+        .expect("the search must succeed");
+    assert_eq!(searched.ids, vec!["note-a", "note-b", "note-c"]);
+
+    let queried = client
+        .query_documents::<Value>(
+            TENANT,
+            "notes",
+            &[DocumentQueryFilter::new(
+                "kind",
+                DocumentQueryOperator::Eq,
+                vec![json!("memo")],
+            )],
+            &[DocumentQuerySort::new(
+                "text",
+                DocumentQuerySortDirection::Desc,
+            )],
+            None,
+            None,
+        )
+        .await
+        .expect("the query must succeed");
+    assert_eq!(
+        queried.ids,
+        vec!["note-c", "note-b", "note-a"],
+        "the ids follow the sort, not the key order"
+    );
+    for (id, document) in queried.ids.iter().zip(&queried.items) {
+        let fetched = client
+            .get_document::<Value>(TENANT, "notes", id)
+            .await
+            .expect("every reported id must name a stored document");
+        assert_eq!(&fetched, document);
+    }
+}

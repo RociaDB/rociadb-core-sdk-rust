@@ -104,16 +104,26 @@ message QueryDocRequest {
 // Trois listages seulement portent ce champ — FindByField, ListDoc, QueryDoc —
 // et ListCollections porte un compte par collection. Les sept autres n'ont
 // aucun total : voir ListBucketsResponse.
+//
+// `ids` : les mêmes trois listages rendent l'identifiant de chaque document,
+// `ids[i]` étant celui de `json[i]`. L'identifiant vit dans la clé, pas dans le
+// corps : un document dont le JSON ne le porte pas ne se retrouvait pas
+// autrement, et ne pouvait pas être réécrit sous le même. Champ ajouté après
+// coup, sous un numéro libre : un client qui ne le connaît pas l'ignore, et un
+// serveur antérieur le laisse vide — `ids` plus court que `json` veut dire
+// « serveur qui ne les rend pas », jamais « document sans identifiant ».
 message FindByFieldResponse {
   repeated bytes json = 1;
   PageResponse page = 2;
   uint64 total_count = 3;
+  repeated string ids = 4;
 }
 
 message ListDocResponse {
   repeated bytes json = 1;
   PageResponse page = 2;
   uint64 total_count = 3;
+  repeated string ids = 4;
 }
 
 message ListCollectionsRequest {
@@ -189,10 +199,12 @@ message ListTenantsResponse {
   PageResponse page = 2;
 }
 
+// `ids[i]` est l'identifiant de `json[i]` : voir FindByFieldResponse.
 message QueryDocResponse {
   repeated bytes json = 1;
   PageResponse page = 2;
   uint64 total_count = 3;
+  repeated string ids = 4;
 }
 
 message PutNodeRequest {
@@ -304,6 +316,15 @@ message UploadRequest {
   bytes checksum = 6;
   bytes chunk = 7;
   string request_id = 8;
+  // Les dates du fichier, en RFC 3339, lues dans l'en-tête seulement. Vides,
+  // le moteur pose l'heure de l'envoi — ce que fait tout client qui écrit un
+  // fichier neuf. Données, elles sont rangées telles quelles et rendues par
+  // Stat : c'est ce qui laisse `rocia-db import` rendre à un fichier les dates
+  // que `rocia-db export` a écrites. Une date qui n'est pas en RFC 3339, ou un
+  // created_at postérieur à updated_at, est refusé en INVALID_ARGUMENT avant
+  // qu'un morceau soit écrit.
+  string created_at = 9;
+  string updated_at = 10;
 }
 
 message DownloadRequest {

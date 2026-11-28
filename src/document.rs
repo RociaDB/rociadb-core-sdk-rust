@@ -53,6 +53,34 @@ pub struct DocumentPage<T> {
     /// single state of the store — but nothing is promised from one call to
     /// the next. See the type-level documentation for what it costs.
     pub total_count: u64,
+    /// The id each document is stored under: `ids[i]` names `items[i]`.
+    ///
+    /// The id lives in the document's key, not in its body, so this is the
+    /// only way to learn it for a document whose JSON does not repeat it —
+    /// or whose `id` field names something else: `ids` always reports the
+    /// key. Pair them with `zip`:
+    ///
+    /// ```rust,no_run
+    /// # use rociadb_sdk::RociaDbBuilder;
+    /// # #[tokio::main]
+    /// # async fn main() -> rociadb_sdk::Result<()> {
+    /// # let client = RociaDbBuilder::new().disable_auth().build().await?;
+    /// let page = client
+    ///     .list_documents::<serde_json::Value>("tenant-1", "products", None, None)
+    ///     .await?;
+    /// for (id, document) in page.ids.iter().zip(&page.items) {
+    ///     println!("{id}: {document}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// **Empty when the server predates rocia-db 1.0.0**, which does not send
+    /// them; from 1.0.0 on it always has the length of `items`. Any other
+    /// length is refused as [`RociaDbError::Decode`](crate::RociaDbError::Decode),
+    /// rather than handed over as a list that would pair documents with the
+    /// wrong ids.
+    pub ids: Vec<String>,
 }
 
 /// A document's graph node binding: the `label` the node id is built from
@@ -324,11 +352,13 @@ fn build_node_binding_request(
     })
 }
 
-/// Decode one page of raw per-item JSON payloads into `T`, and map the
-/// page's cursor with [`non_empty`]. Shared by
+/// Decode one page of raw per-item JSON payloads into `T`, map the page's
+/// cursor with [`non_empty`], and check that `ids` pairs with the items (see
+/// [`DocumentPage::ids`]). Shared by
 /// [`RociaDbClient::list_documents`], [`RociaDbClient::search_documents`]
 /// and [`RociaDbClient::query_documents`] — the three RPCs whose response
-/// shape is "a list of JSON blobs plus an optional `PageResponse`" — so
+/// shape is "a list of JSON blobs, their ids, a total and an optional
+/// `PageResponse`" — so
 /// the extraction rule is defined, and unit-tested, in exactly one place
 /// against a synthetic response instead of being copy-pasted three times
 /// and only ever exercised through a live gRPC call.
@@ -342,11 +372,20 @@ fn build_node_binding_request(
 /// nothing to act on.
 fn decode_document_page<T>(
     json: Vec<Vec<u8>>,
+    ids: Vec<String>,
     page: Option<PageResponse>,
-) -> std::result::Result<(Vec<T>, Option<String>), serde_json::Error>
+    total_count: u64,
+) -> std::result::Result<DocumentPage<T>, serde_json::Error>
 where
     T: DeserializeOwned,
 {
+    if !ids.is_empty() && ids.len() != json.len() {
+        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+            "the server returned {} ids for {} documents",
+            ids.len(),
+            json.len()
+        )));
+    }
     let items = json
         .into_iter()
         .enumerate()
@@ -356,7 +395,12 @@ where
             })
         })
         .collect::<std::result::Result<Vec<T>, serde_json::Error>>()?;
-    Ok((items, page.and_then(|page| non_empty(page.next_cursor))))
+    Ok(DocumentPage {
+        items,
+        next_cursor: page.and_then(|page| non_empty(page.next_cursor)),
+        total_count,
+        ids,
+    })
 }
 
 impl RociaDbClient {
@@ -568,13 +612,13 @@ impl RociaDbClient {
                 async move { upstream.list_doc(request).await }
             })
             .await?;
-        let (items, next_cursor) = decode_document_page::<T>(response.json, response.page)
-            .decode_context("listed documents")?;
-        Ok(DocumentPage {
-            items,
-            next_cursor,
-            total_count: response.total_count,
-        })
+        decode_document_page::<T>(
+            response.json,
+            response.ids,
+            response.page,
+            response.total_count,
+        )
+        .decode_context("listed documents")
     }
 
     /// Find documents whose `search_field` equals `value` (`FindByField`).
@@ -621,13 +665,13 @@ impl RociaDbClient {
                 async move { upstream.find_by_field(request).await }
             })
             .await?;
-        let (items, next_cursor) = decode_document_page::<T>(response.json, response.page)
-            .decode_context("search results")?;
-        Ok(DocumentPage {
-            items,
-            next_cursor,
-            total_count: response.total_count,
-        })
+        decode_document_page::<T>(
+            response.json,
+            response.ids,
+            response.page,
+            response.total_count,
+        )
+        .decode_context("search results")
     }
 
     /// Execute a paginated multi-filter document query.
@@ -683,13 +727,13 @@ impl RociaDbClient {
                 async move { upstream.query_doc(request).await }
             })
             .await?;
-        let (items, next_cursor) = decode_document_page::<T>(response.json, response.page)
-            .decode_context("queried documents")?;
-        Ok(DocumentPage {
-            items,
-            next_cursor,
-            total_count: response.total_count,
-        })
+        decode_document_page::<T>(
+            response.json,
+            response.ids,
+            response.page,
+            response.total_count,
+        )
+        .decode_context("queried documents")
     }
 
     /// List the document collections holding at least one document. Each
@@ -1003,13 +1047,24 @@ mod tests {
         let page = Some(PageResponse {
             next_cursor: "cursor-2".to_string(),
         });
-        let (items, next_cursor) = decode_document_page::<serde_json::Value>(json, page)
-            .expect("well-formed items must decode");
+        let page = decode_document_page::<serde_json::Value>(
+            json,
+            vec!["doc-1".to_string(), "doc-2".to_string()],
+            page,
+            42,
+        )
+        .expect("well-formed items must decode");
         assert_eq!(
-            items,
+            page.items,
             vec![serde_json::json!({"n": 1}), serde_json::json!({"n": 2})]
         );
-        assert_eq!(next_cursor.as_deref(), Some("cursor-2"));
+        assert_eq!(
+            page.ids,
+            vec!["doc-1", "doc-2"],
+            "ids[i] must name items[i]"
+        );
+        assert_eq!(page.next_cursor.as_deref(), Some("cursor-2"));
+        assert_eq!(page.total_count, 42);
     }
 
     #[test]
@@ -1017,11 +1072,11 @@ mod tests {
         let page = Some(PageResponse {
             next_cursor: String::new(),
         });
-        let (items, next_cursor) = decode_document_page::<serde_json::Value>(vec![], page)
+        let page = decode_document_page::<serde_json::Value>(vec![], vec![], page, 0)
             .expect("an empty page must still decode");
-        assert!(items.is_empty());
+        assert!(page.items.is_empty());
         assert!(
-            next_cursor.is_none(),
+            page.next_cursor.is_none(),
             "an empty next_cursor means \"no further page\" and must map to None — \
              the same rule list_documents/search_documents/query_documents depend on \
              to know when to stop paginating"
@@ -1030,10 +1085,36 @@ mod tests {
 
     #[test]
     fn decode_document_page_with_no_page_message_has_no_cursor() {
-        let (items, next_cursor) = decode_document_page::<serde_json::Value>(vec![], None)
+        let page = decode_document_page::<serde_json::Value>(vec![], vec![], None, 0)
             .expect("a missing page message must still decode");
-        assert!(items.is_empty());
-        assert!(next_cursor.is_none());
+        assert!(page.items.is_empty());
+        assert!(page.next_cursor.is_none());
+    }
+
+    #[test]
+    fn decode_document_page_accepts_a_server_that_sends_no_ids() {
+        // A server older than rocia-db 1.0.0 does not know the field, so the
+        // page arrives with documents and no ids: that is a page, not an error.
+        let json = vec![serde_json::to_vec(&serde_json::json!({"n": 1})).expect("encode")];
+        let page = decode_document_page::<serde_json::Value>(json, vec![], None, 1)
+            .expect("a page without ids must still decode");
+        assert_eq!(page.items.len(), 1);
+        assert!(page.ids.is_empty());
+    }
+
+    #[test]
+    fn decode_document_page_refuses_ids_that_do_not_pair_with_the_items() {
+        let json = vec![
+            serde_json::to_vec(&serde_json::json!({"n": 1})).expect("encode"),
+            serde_json::to_vec(&serde_json::json!({"n": 2})).expect("encode"),
+        ];
+        let error =
+            decode_document_page::<serde_json::Value>(json, vec!["doc-1".to_string()], None, 2)
+                .expect_err("one id for two documents must not be handed over as a pairing");
+        assert!(
+            error.to_string().contains("1 ids for 2 documents"),
+            "the error must give both counts, got: {error}"
+        );
     }
 
     #[test]
@@ -1046,7 +1127,7 @@ mod tests {
             b"{ not valid json".to_vec(),
             serde_json::to_vec(&serde_json::json!({"n": 3})).expect("encode must succeed"),
         ];
-        let error = decode_document_page::<serde_json::Value>(json, None)
+        let error = decode_document_page::<serde_json::Value>(json, vec![], None, 3)
             .expect_err("a malformed item must fail to decode");
         assert!(
             error.to_string().contains("item 1"),
@@ -1060,10 +1141,12 @@ mod tests {
             items: vec!["a", "b"],
             next_cursor: Some("cursor-2".to_string()),
             total_count: 42,
+            ids: vec!["id-a".to_string(), "id-b".to_string()],
         };
         assert_eq!(page.items, vec!["a", "b"]);
         assert_eq!(page.next_cursor.as_deref(), Some("cursor-2"));
         assert_eq!(page.total_count, 42);
+        assert_eq!(page.ids, vec!["id-a", "id-b"]);
     }
 
     #[test]
@@ -1072,6 +1155,7 @@ mod tests {
             items: vec![1, 2, 3],
             next_cursor: None,
             total_count: 3,
+            ids: vec!["1".to_string(), "2".to_string(), "3".to_string()],
         };
         assert!(page.next_cursor.is_none());
         assert_eq!(page.items, vec![1, 2, 3]);
@@ -1084,12 +1168,14 @@ mod tests {
             items: vec![1],
             next_cursor: None,
             total_count: 1,
+            ids: vec!["only".to_string()],
         };
         assert_eq!(page.clone(), page);
         let different = DocumentPage {
             items: vec![1],
             next_cursor: None,
             total_count: 2,
+            ids: vec!["only".to_string()],
         };
         assert_ne!(page, different);
     }

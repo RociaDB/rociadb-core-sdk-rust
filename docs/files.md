@@ -26,8 +26,19 @@ implement for you.
   `FileStreamUploadOptions` has a `chunk_size` knob.
 - **The first message carries the metadata**: `tenant_id`, `bucket`,
   `file_id`, `size_bytes` (the exact total byte count), `content_type`,
-  `checksum` and `request_id`. Every later message is read only for its
+  `checksum`, `request_id`, and — only when restoring a file's dates —
+  `created_at` and `updated_at`. Every later message is read only for its
   `chunk` field.
+- **`created_at` and `updated_at` stay empty for a new file**, and the
+  server stamps the commit time. Set them, both at once, only to give a
+  file back an age it had elsewhere — a restore or a copy between
+  installations — with `FileUploadOptions::with_timestamps` or
+  `FileStreamUploadOptions::with_timestamps`. The server stores them as
+  written and `stat_file` returns them unchanged; a value that is not
+  RFC 3339, one without the other, or a `created_at` later than
+  `updated_at` is rejected with `INVALID_ARGUMENT` before any chunk is
+  written. A server older than rocia-db 1.0.0 ignores both without an
+  error.
 - **`checksum` must be exactly 32 raw bytes**, a SHA-256 digest. The server
   rejects any other length, empty included, with `INVALID_ARGUMENT`
   (`"checksum must be 32 bytes (sha256)"`). The SDK types it as `[u8; 32]`,
@@ -276,11 +287,18 @@ let requests = vec![UploadRequest {
     checksum: checksum.to_vec(),
     chunk: b"hello RociaDB".to_vec(),
     request_id: "import-42:manual.txt".to_string(),
+    ..UploadRequest::default()
 }];
 client.upload_file_stream(stream::iter(requests)).await?;
 # Ok(())
 # }
 ```
+
+End every `UploadRequest` literal with `..UploadRequest::default()`.
+`UploadRequest` is the generated protobuf message, not an SDK-owned type, so
+it gains a field whenever the server's contract does — `created_at` and
+`updated_at` arrived with rocia-db 1.0.0 — and a literal that names every
+field stops compiling on that day.
 
 Getting the chunk *size* wrong here fails fast with `INVALID_ARGUMENT`
 rather than corrupting a later download — but a wrong `size_bytes` total, or

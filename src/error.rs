@@ -373,21 +373,31 @@ impl RociaDbError {
     }
 
     /// The server's `reason` trailing metadata, present only for
-    /// [`RociaDbError::Status`]. Six of its seven values are exactly the
-    /// snake_case name of the gRPC code returned alongside them —
-    /// `invalid_argument`, `not_found`, `already_exists`,
-    /// `permission_denied`, `unauthenticated`, `internal` — so branching on
-    /// `reason()` partitions errors no differently than branching on
-    /// [`Self::code`] (or the `is_*` predicates) already does; prefer those
-    /// for control flow and reach for `reason()` only when you need a
-    /// stable string to log or forward rather than to match on.
+    /// [`RociaDbError::Status`].
     ///
-    /// The exception is [`tonic::Code::Aborted`]: its `reason` is
-    /// `"conflict"`, not the `"aborted"` the pattern above would predict.
-    /// The naming does not carry a different meaning — see
-    /// [`Self::is_aborted`] for what the code itself signals — but it is
-    /// the one place `reason()` and `code()` genuinely diverge rather than
-    /// mirroring each other under two names.
+    /// For most errors it is the snake_case name of the gRPC code returned
+    /// alongside it — `invalid_argument`, `not_found`, `already_exists`,
+    /// `permission_denied`, `unauthenticated`, `internal` — and there
+    /// branching on `reason()` partitions errors no differently than
+    /// branching on [`Self::code`] (or the `is_*` predicates) already does.
+    /// [`tonic::Code::Aborted`] carries `"conflict"` rather than `"aborted"`;
+    /// the naming carries no extra meaning — see [`Self::is_aborted`].
+    ///
+    /// Three codes are different: the code says what kind of refusal it is,
+    /// and only the `reason` says why, which decides what to do next.
+    ///
+    /// | Code | `reason` | Replay? |
+    /// | ---- | -------- | ------- |
+    /// | `FAILED_PRECONDITION` | `tenant_purging` | no: the tenant is being erased |
+    /// | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | no: the installation is being decommissioned, on every node |
+    /// | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | not as is: free space first |
+    /// | `RESOURCE_EXHAUSTED` | `disk_full` | not as is: an operator has to add space |
+    /// | `UNAVAILABLE` | `write_timeout`, `storage_unavailable` | yes, spaced, with the same `request_id`: the write may have landed |
+    /// | `UNAVAILABLE` | `purge_marks_stale` | yes, spaced, here or on another node |
+    ///
+    /// `docs/errors-and-retries.md` says more about each. `None` when the status carried no `reason` —
+    /// which is always the case for a `DEADLINE_EXCEEDED` the SDK's own
+    /// request timeout produced.
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Status { status, .. } => status

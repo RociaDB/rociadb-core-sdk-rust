@@ -111,14 +111,32 @@ all three return `None`.
 - `reason()` — the `reason` trailing metadata the server attaches to every
   error.
 
-Six of the seven `reason` values are exactly the snake_case name of the code
-returned alongside them — `invalid_argument`, `not_found`, `already_exists`,
+For most errors the `reason` is exactly the snake_case name of the code
+returned alongside it — `invalid_argument`, `not_found`, `already_exists`,
 `permission_denied`, `unauthenticated`, `internal` — so branching on
-`reason()` partitions errors no differently than branching on `code()`.
-Prefer the code (or a predicate) for control flow and use `reason()` when
-you need a stable string to log or forward. The one exception is `ABORTED`,
-whose `reason` is `"conflict"` rather than the `"aborted"` the pattern would
+`reason()` partitions them no differently than branching on `code()`.
+`ABORTED` carries `"conflict"` rather than the `"aborted"` the pattern would
 predict; the naming carries no extra meaning.
+
+Three codes are different: the code says what kind of refusal it is, and
+only the `reason` says why — which decides what to do next. Branch on
+`reason()` for these.
+
+| Code | `reason` | What happened | Replay? |
+| ---- | -------- | ------------- | ------- |
+| `FAILED_PRECONDITION` | `tenant_purging` | the operator is erasing this tenant; any call naming it is refused, reads included | **no** — nothing it held will be served again; once the purge ends, the tenant starts over empty on its next write |
+| `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | the whole installation is being decommissioned | **no**, not here and not on another node of the same installation |
+| `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | the write would take the installation past `limits.max_storage_bytes`; the message gives usage and quota in bytes | **not as is** — reads, deletes and writes that do not grow still pass, so free space first |
+| `RESOURCE_EXHAUSTED` | `disk_full` | a TiKV store is under its disk reserve and refuses every write, deletes included; reads pass | **not as is** — an operator has to add space |
+| `UNAVAILABLE` | `write_timeout` | a TiKV write did not finish within `purge.write_timeout_ms` (10 s by default) | **yes**, spaced, with the **same `request_id`**: the write may have landed |
+| `UNAVAILABLE` | `storage_unavailable` | the storage cluster did not answer — PD unreachable or leaderless, a store unreachable — after up to about thirty seconds | **yes**, spaced, with the **same `request_id`**: the write may have landed |
+| `UNAVAILABLE` | `purge_marks_stale` | this node has not been able to re-read the purge marks for too long and serves nothing until it does | **yes**, spaced, here or on another node |
+
+The SDK has no predicate for these three codes: compare `code()` with
+`Code::FailedPrecondition`, `Code::ResourceExhausted` or `Code::Unavailable`
+(`rociadb_sdk::Code` re-exports `tonic::Code`) and read `reason()`. A
+`UNAVAILABLE` the SDK raised itself, because it could not reach a server at
+all, carries no `reason`.
 
 `DEADLINE_EXCEEDED` is the one code the SDK itself can produce without the
 server saying anything: it is what a
@@ -154,7 +172,7 @@ let document = match outcome {
 | Predicate | Code | What it means here |
 | --------- | ---- | ------------------ |
 | `is_unauthenticated()` | `UNAUTHENTICATED` | on every call but `upload_file_chunked` / `upload_file_stream`, a *refreshed* credential was rejected too — see [authentication](authentication.md) |
-| `is_permission_denied()` | `PERMISSION_DENIED` | valid token, missing scope: final, a refresh will not help |
+| `is_permission_denied()` | `PERMISSION_DENIED` | valid token, missing scope — a write with a read-only token, or any call at all, reads included, with a token from the server's `admin` account: final, a refresh will not help |
 | `is_not_found()` | `NOT_FOUND` | every single-item read can return it, and so can `add_edge` when an endpoint node is missing. Listings return an empty page instead, and the deletes are idempotent, so neither ever reports it |
 | `is_invalid_argument()` | `INVALID_ARGUMENT` | a rule only the server knows; retrying changes nothing |
 | `is_already_exists()` | `ALREADY_EXISTS` | in this SDK, only `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule |
@@ -267,15 +285,22 @@ was added.
 | `retry_unavailable` | `with_retry_unavailable` | `false` |
 
 **What is retried.** `ABORTED` always. `UNAVAILABLE` only when
-`with_retry_unavailable(true)` is set: it means the SDK could not reach a
-working server at all — tonic reports a failed dial that way, and so does a
-server that is restarting or draining. Retrying it is safe for a read, and
-safe for a write **that carries a caller-supplied `request_id`**; it is off
-by default because for a write with an SDK-generated key a retry is a
-second, distinct write as far as the server is concerned, and the original
-may well have been applied before the connection broke. Nothing else is ever
+`with_retry_unavailable(true)` is set. It has two sources: the SDK could not
+reach a working server at all — tonic reports a failed dial that way, and so
+does a server that is restarting or draining — or the server reached its
+storage too slowly or not at all (`write_timeout`, `storage_unavailable`,
+`purge_marks_stale`, [above](#reading-a-status)). Retrying it is safe for a
+read, and safe for a write **that carries a caller-supplied `request_id`**;
+it is off by default because for a write with an SDK-generated key a retry
+is a second, distinct write as far as the server is concerned, and the
+original may well have been applied — before the connection broke, or
+before the server's own storage write timed out. Under
+`storage_unavailable` the server has already waited up to about thirty
+seconds before answering, so give this policy a `max_delay` measured in
+seconds, not milliseconds. Nothing else is ever
 retried — replaying an `INVALID_ARGUMENT` or a `NOT_FOUND` would only turn
-one clear failure into several slow ones, and `UNAUTHENTICATED` is already
+one clear failure into several slow ones, a `FAILED_PRECONDITION` or a
+`RESOURCE_EXHAUSTED` would be refused the same way until an operator acts, and `UNAUTHENTICATED` is already
 refreshed and retried inside the client.
 
 **Reuse one `request_id` across every attempt.** Because `ABORTED` never

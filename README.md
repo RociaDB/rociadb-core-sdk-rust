@@ -10,6 +10,11 @@ bookkeeping, and the file-upload wire contract, so callers work with plain
 Rust types (`serde_json::Value`, or any `Serialize` / `DeserializeOwned`
 type of their own) instead of hand-building protobuf messages.
 
+It speaks the gRPC contract of **rocia-db 1.0.0**: the `.proto` in
+[`proto/`](proto/) is a byte-for-byte copy of the server's at `v1.0.0`. An
+older server still answers every call; it just leaves out what 1.0.0 added —
+document ids on listings, and caller-supplied file dates.
+
 The Node.js/TypeScript SDK lives in its own sibling repository
 ([`rociadb-core-sdk-ts`](https://github.com/RociaDB/rociadb-core-sdk-ts)),
 not in this checkout — there is no `typescript/` directory here.
