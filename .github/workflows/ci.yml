@@ -43,8 +43,9 @@ env:
 # filesystem and a `rust-cache` that outlive the job and can be poisoned for the
 # runs that follow, including the `msrv` job that validates `Cargo.lock`.
 # GitHub's own guidance is to use self-hosted runners only with private
-# repositories, for exactly this reason. Nothing here needs that runner: a bare
-# toolchain is the whole requirement, so the ephemeral hosted ones cost nothing
+# repositories, for exactly this reason. Nothing here needs that runner: a Rust
+# toolchain and the C compiler every hosted image ships are the whole
+# requirement, so the ephemeral hosted ones cost nothing
 # and close the hole. Do not move these jobs back without either making the
 # runners ephemeral or requiring approval for every outside contributor.
 #
@@ -98,7 +99,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: MSRV 1.88
+    name: MSRV 1.100
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -106,7 +107,9 @@ jobs:
       # Must match `rust-version` in Cargo.toml. `--locked` is what makes this
       # job meaningful: it checks the committed Cargo.lock, not whatever newer
       # resolution a fresh update would pick.
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --lib --all-features --locked
 

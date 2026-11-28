@@ -5,20 +5,21 @@ edition = "2024"
 description = "Rust client SDK for RociaDB document, graph, file, and tenant gRPC services"
 license = "Apache-2.0"
 repository = "https://github.com/RociaDB/rociadb-core-sdk-rust"
-homepage = "https://github.com/RociaDB/rociadb-core-sdk-rust"
 documentation = "https://docs.rs/rociadb-sdk"
 readme = "README.md"
 keywords = ["rociadb", "database", "grpc", "sdk", "async"]
 categories = ["api-bindings", "database", "network-programming", "asynchronous"]
-# `edition = "2024"` needs 1.85, but the real floor comes from the dependency
-# graph rather than the edition: tonic and tonic-prost 0.14.6 — which the
-# "0.14.2" requirement below already resolves to — declare `rust-version =
-# "1.88"`, as does the `tonic-prost-build` used at build time, and the icu_*
-# crates reached through reqwest -> url -> idna declare 1.86. `protox` itself
-# asks for only 1.74, so it does not move this floor. Re-check this field after
-# any `cargo update` that moves tonic, tonic-prost, tonic-prost-build, or
-# reqwest.
-rust-version = "1.88"
+# The latest stable Rust when it was set, on purpose rather than a floor the
+# dependency graph forces: edition 2024 makes Cargo's resolver MSRV-aware, so
+# `cargo update` picks only dependency versions whose own `rust-version` is at
+# most this value. An older value here holds the lock file back on older
+# releases of every dependency — security fixes included — even when this
+# crate's own code would build on them. The graph itself asks for less: its
+# highest declared floor was 1.89 (uuid 1.29), with tonic, tonic-prost and sha2
+# 0.11 at 1.88. Raise this field
+# along with `mise.toml` and the `msrv` job in `.github/workflows/ci.yml`, then
+# run `cargo update`.
+rust-version = "1.100"
 # Repository-only files that a consumer of the published crate has no use for.
 # Everything the build needs — `build.rs` and `proto/` — must stay in the
 # package; the Google well-known types are not vendored, `protox` supplies them
@@ -41,15 +42,24 @@ exclude = [".github", "AGENTS.md", "deny.toml", "mise.toml"]
 bytes = "1"
 futures = "0.3.31"
 http = "1"
-# `rustls-tls-native-roots` (not the default `rustls-tls`, which bundles the
-# webpki/Mozilla root set) so reqwest trusts the same certificates as tonic's
-# `tls-native-roots` below. If these two ever disagree, a self-hosted
+# `rustls` is reqwest 0.13's rustls backend: aws-lc-rs as the crypto provider
+# and `rustls-platform-verifier` for certificates, which verifies against the
+# operating system's trust store — through `rustls-native-certs` on Linux and
+# the BSDs, the operating system's own verifier on macOS, Windows and Android — so
+# reqwest trusts the same certificates as tonic's `tls-native-roots` below.
+# (The verifier's bundled Mozilla roots are compiled for wasm32 only, which this
+# crate does not target; see `deny.toml`.) `form` encodes the OAuth2
+# client-credentials body, a feature of its own since 0.13. Not
+# `rustls-no-provider`: reqwest 0.13 then reads only the process-wide
+# `CryptoProvider` default and panics in `Client::new()` when none was
+# installed, which would hit `build()` and any caller handing `auth` a
+# `reqwest::Client`. If the two TLS stacks ever disagree, a self-hosted
 # deployment whose gRPC and OAuth2 token endpoints both present a certificate
 # from an internally-installed CA gets a channel that connects fine and a
 # token fetch that fails TLS verification against that same CA — `build()`
 # then surfaces a confusing auth error even though the CA was provisioned
 # correctly at the OS level. Keep both crates reading from the OS trust store.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls"] }
 # Nothing in `src/` names `prost` directly; the generated code does, for
 # `::prost::Message` and `::prost::alloc::*`, which is why it is a regular
 # dependency and not a build dependency. There is deliberately no
@@ -62,12 +72,12 @@ prost = "0.14.1"
 # lets `RociaDbBuilder`, `TokenManagerInner` and `TokenResponse` derive `Debug`
 # instead of carrying hand-written redacting impls. The `serde` feature is
 # needed because `TokenResponse::access_token` is deserialized straight from the
-# IdP's JSON into a `SecretString`. MSRV 1.60, well under this crate's 1.88, and
+# IdP's JSON into a `SecretString`. MSRV 1.60, well under this crate's own, and
 # its only dependency is `zeroize` (already in the graph via rustls).
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11.2"
 thiserror = "2"
 # The library needs `rt` (the token-refresh task spawned in `src/auth.rs`),
 # `sync` (its `Mutex`/`Notify`/`oneshot`), `time` and `macros` (its
@@ -85,8 +95,12 @@ tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] 
 # server-auto) — this SDK is a gRPC client only, build.rs disables server
 # codegen, and nothing in src/ uses a server API. `tls-native-roots` already
 # pulls in `channel`, which is all `tonic::transport::{Channel, Endpoint,
-# ClientTlsConfig}` need.
-tonic = { version = "0.14.2", default-features = false, features = ["codegen", "tls-native-roots"] }
+# ClientTlsConfig}` need. `tls-aws-lc` names the crypto provider reqwest above
+# already uses, so aws-lc-rs is the only rustls provider compiled. tonic, like
+# reqwest, uses the process-wide `CryptoProvider` when the application has
+# installed one and falls back to its own feature's provider otherwise, so the
+# SDK never needs a default installed.
+tonic ={ version = "0.14.9", default-features = false, features = ["codegen", "tls-native-roots", "tls-aws-lc"] }
 tonic-prost = "0.14.2"
 tracing = "0.1"
 uuid = { version = "1.19.0", features = ["v4"] }
@@ -143,9 +157,9 @@ tonic = { version = "0.14.2", default-features = false, features = [
 # the `prost_build::Config` it re-exports, which is why `prost-build` itself
 # does not need to be listed here. Both must agree on the `prost-types` major
 # version, since the `FileDescriptorSet` protox produces is handed straight to
-# `tonic_prost_build`: protox 0.9 and tonic-prost-build 0.14 both use
+# `tonic_prost_build`: protox 0.10 and tonic-prost-build 0.14 both use
 # `prost-types` 0.14. The prost and tonic runtime crates the generated code
 # links against are regular dependencies above, not build dependencies.
 [build-dependencies]
-protox = "0.9.1"
+protox = "0.10.0"
 tonic-prost-build = { version = "0.14.2" }

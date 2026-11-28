@@ -187,6 +187,23 @@ the 1.0 names are gone, and the table below maps every one of them.
   names every field stops compiling: end it with `..UploadRequest::default()`,
   which also keeps it compiling the next time the contract grows. Leave both
   fields empty unless the upload restores a file's dates (see *Added*).
+- **The minimum supported Rust version is raised from 1.88 to 1.100**, the
+  latest stable. Edition 2024 makes Cargo's resolver MSRV-aware, so a 1.88
+  floor was holding this crate's own lock file on older releases of its
+  dependencies. A consumer on an older toolchain must upgrade, or stay on 1.x.
+- **`reqwest` 0.12 → 0.13.** `auth::fetch_token` and `auth::TokenManager::new`
+  take a `reqwest::Client`, so a caller who builds their own must build it from
+  `reqwest` 0.13. `RociaDbBuilder::build` is unaffected: it builds its own.
+- **The rustls crypto provider is `aws-lc-rs`, not `ring`**, for both the gRPC
+  channel (tonic's `tls-aws-lc`) and the OAuth2 client (reqwest 0.13's
+  `rustls`). Both use the process-wide `CryptoProvider` when the application
+  has installed one, and fall back to aws-lc-rs explicitly otherwise, so
+  nothing has to be installed, and an application that also enables rustls's
+  `ring` feature for its own use keeps working. Building aws-lc-rs needs a C
+  compiler, as `ring` did; on Linux no CMake, and on Windows no NASM. The
+  OAuth2 client now verifies certificates through `rustls-platform-verifier`
+  instead of loading the native roots itself: still the operating system's
+  trust store, which the gRPC channel also reads.
 
 ### Added
 
@@ -455,7 +472,7 @@ the 1.0 names are gone, and the table below maps every one of them.
   per-RPC failures, per-RPC delays and a recorder of every request and its
   `authorization` header.
 - `.github/workflows/ci.yml`: formatting, Clippy, tests, a documentation
-  build with `RUSTDOCFLAGS="-D warnings"`, an MSRV job on Rust 1.88, and a
+  build with `RUSTDOCFLAGS="-D warnings"`, an MSRV job on Rust 1.100, and a
   `cargo deny` job.
 - `deny.toml`: RustSec advisories, a permissive-only licence allow-list,
   duplicate and wildcard bans as warnings, and crates.io as the only allowed
@@ -515,11 +532,12 @@ the 1.0 names are gone, and the table below maps every one of them.
 - `README.md` is rewritten for the 2.0 API and cut from 1 159 lines to a
   quick start plus the conventions that apply everywhere; the reference
   material moved to `docs/`.
-- The minimum supported Rust version is **unchanged at 1.88** — 1.0.0 already
-  declared it. The `rust-version` field now carries a comment recording which
-  dependencies pin the floor (tonic, tonic-prost and tonic-prost-build all
-  declare 1.88; the `icu_*` crates reached through reqwest declare 1.86), and
-  CI checks it against the committed `Cargo.lock`.
+- The `rust-version` field now carries a comment explaining why it tracks the
+  latest stable Rust (see *Breaking*), and CI checks it against the committed
+  `Cargo.lock`. `mise.toml` pins the same toolchain.
+- `sha2` 0.10 → 0.11 and, at build time, `protox` 0.9 → 0.10. Neither appears
+  in a public signature; the `sha2` example in `docs/files.md` is unchanged and
+  compiles against 0.11.
 - `Cargo.toml`'s `exclude` list now also drops `.github`, `deny.toml` and
   `mise.toml` from the published package. `CHANGELOG.md` and `docs/` are
   deliberately included.

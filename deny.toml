@@ -22,7 +22,8 @@ ignore = []
 #   - BSD-3-Clause: `subtle`, which offers nothing else, and one side of
 #     `matchit`'s "MIT AND BSD-3-Clause" (a dev-only crate, reached through the
 #     `tonic` server/router feature stack the integration tests build with)
-#   - ISC: `ring` (Apache-2.0 AND ISC), `untrusted`, `rustls-webpki`
+#   - ISC: `aws-lc-rs` and `aws-lc-sys` (each an `AND` that includes ISC),
+#     `untrusted`, `rustls-webpki`
 #   - Unicode-3.0: the `icu_*` crates reached through reqwest -> url -> idna
 #   - Zlib: `foldhash`, which offers nothing else
 # Adding a licence here is a deliberate decision: a copyleft licence must never
@@ -36,6 +37,17 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+
+# `webpki-root-certs` is Mozilla's CA bundle as data, under the permissive
+# CDLA-Permissive-2.0. `rustls-platform-verifier` (through reqwest) depends on it
+# for wasm32 only, a target this crate does not build for: everywhere else the
+# verifier reads the operating system's trust store. cargo-deny checks every
+# target, so the crate is in the graph it walks without ever being compiled
+# into this SDK. Scoped to this one crate so the licence is not accepted for
+# anything else that might bring it in later.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
 
 [bans]
 # Warn rather than deny: duplicate versions in a transitive graph this size are

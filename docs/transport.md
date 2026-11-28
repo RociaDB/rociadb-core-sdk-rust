@@ -154,7 +154,8 @@ against with `domain_name`.
 
 **A private CA has to be installed in two places.** `tls_config` governs the
 gRPC channel only; the OAuth2 token client keeps reading the OS trust store
-(`reqwest` is built with `rustls-tls-native-roots` for precisely that reason).
+(`reqwest` is built with `rustls-platform-verifier`, which verifies against
+that store, for precisely that reason).
 Narrowing the channel to a private CA while the token endpoint presents a
 publicly-signed certificate — or the reverse — leaves you with a channel that
 connects and a token fetch that fails TLS verification, which `build()` then

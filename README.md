@@ -45,10 +45,16 @@ compiler, so there is no `protoc` binary to install and no `PROTOC`
 environment variable to set — on a developer machine, in CI, or on docs.rs.
 The Google well-known types the API imports come from `protox` itself.
 
-`Cargo.toml` declares `rust-version = "1.88"`, the minimum toolchain this
-crate is built and tested against. The floor comes from the dependency
-graph, not from `edition = "2024"`; the comment above that field records
-which dependencies pin it.
+A C compiler is needed, as for almost any Rust crate that talks TLS: the
+crypto provider behind both rustls stacks, `aws-lc-rs`, builds its C sources
+with it. On Linux it needs nothing more — no CMake — and on Windows rustls
+turns on aws-lc's prebuilt NASM objects, so NASM need not be installed either.
+
+`Cargo.toml` declares `rust-version = "1.100"`, the minimum toolchain this
+crate is built and tested against. It tracks the latest stable Rust rather
+than the lowest version the dependency graph would allow, so that Cargo's
+MSRV-aware resolver keeps the lock file on current dependency releases; the
+comment above that field explains the trade-off.
 
 This is a standalone crate, not a workspace member. To work against an
 unreleased change, depend on a checkout or on git:

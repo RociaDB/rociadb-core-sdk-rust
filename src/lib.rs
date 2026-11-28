@@ -141,8 +141,11 @@
 //!
 //! # Building
 //!
-//! No system dependency is required: `cargo build` on a bare Rust toolchain
-//! is enough. The build script compiles the `.proto` bundled with this crate
+//! No system dependency is required beyond a C compiler — which `aws-lc-rs`,
+//! the crypto provider behind both rustls stacks, builds its sources with —
+//! so `cargo build` on a bare Rust toolchain is enough wherever `cc` works. No
+//! CMake on Linux, and no NASM on Windows: rustls turns on aws-lc's prebuilt
+//! NASM objects. The build script compiles the `.proto` bundled with this crate
 //! using [`protox`](https://docs.rs/protox), a pure-Rust protobuf compiler,
 //! so there is no `protoc` binary to install and no `PROTOC` environment
 //! variable to set — on a developer machine, in CI, or on docs.rs. The
