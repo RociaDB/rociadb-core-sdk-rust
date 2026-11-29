@@ -216,8 +216,12 @@ only useful for documentation rendering changes.
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock`
-   follows).
+1. Pick the version by the policy every RociaDB SDK follows,
+   [`rociadb-sdks/VERSIONING.md`](https://github.com/RociaDB/rociadb-sdks/blob/main/VERSIONING.md):
+   `MAJOR.MINOR` is a feature set defined there and must be implemented exactly,
+   and a `PATCH` release carries fixes only — never an addition or a change in
+   behaviour. Then bump `version` in `Cargo.toml` (and run `cargo check` so
+   `Cargo.lock` follows).
 2. Replace `Unreleased` with the release date in that version's `CHANGELOG.md`
    heading.
 3. Run the seven commands above; they must all pass.
