@@ -10,6 +10,11 @@ bookkeeping, and the file-upload wire contract, so callers work with plain
 Rust types (`serde_json::Value`, or any `Serialize` / `DeserializeOwned`
 type of their own) instead of hand-building protobuf messages.
 
+It speaks the gRPC contract of **rocia-db 1.0.0**: the `.proto` in
+[`proto/`](proto/) is a byte-for-byte copy of the server's at `v1.0.0`. An
+older server still answers every call; it just leaves out what 1.0.0 added —
+document ids on listings, and caller-supplied file dates.
+
 The Node.js/TypeScript SDK lives in its own sibling repository
 ([`rociadb-core-sdk-ts`](https://github.com/RociaDB/rociadb-core-sdk-ts)),
 not in this checkout — there is no `typescript/` directory here.
@@ -40,10 +45,16 @@ compiler, so there is no `protoc` binary to install and no `PROTOC`
 environment variable to set — on a developer machine, in CI, or on docs.rs.
 The Google well-known types the API imports come from `protox` itself.
 
-`Cargo.toml` declares `rust-version = "1.88"`, the minimum toolchain this
-crate is built and tested against. The floor comes from the dependency
-graph, not from `edition = "2024"`; the comment above that field records
-which dependencies pin it.
+A C compiler is needed, as for almost any Rust crate that talks TLS: the
+crypto provider behind both rustls stacks, `aws-lc-rs`, builds its C sources
+with it. On Linux it needs nothing more — no CMake — and on Windows rustls
+turns on aws-lc's prebuilt NASM objects, so NASM need not be installed either.
+
+The minimum supported Rust version is **1.85**, the oldest the 2024 edition
+allows; CI builds and runs the whole test suite on it. You do not need to pin
+anything for it: on an older-but-supported toolchain, Cargo's MSRV-aware
+resolver picks the newest release of each dependency that still builds there.
+This repository itself develops on the latest stable Rust (see `mise.toml`).
 
 This is a standalone crate, not a workspace member. To work against an
 unreleased change, depend on a checkout or on git:

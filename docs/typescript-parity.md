@@ -14,6 +14,16 @@ other.**
 > the `.proto` change has to be mirrored there as well; confirm both, then
 > remove this note.
 
+> **Parity unverified for the rocia-db 1.0.0 contract.** The `.proto` here is
+> synced with the server's `v1.0.0`, which adds `ids` to the three document
+> listings (`DocumentPage::ids`) and `created_at` / `updated_at` to
+> `UploadRequest` (`FileUploadOptions::with_timestamps`,
+> `FileStreamUploadOptions::with_timestamps`). Per `AGENTS.md` that `.proto`
+> change has to be mirrored byte for byte into
+> [`rociadb-core-sdk-ts`](https://github.com/RociaDB/rociadb-core-sdk-ts),
+> and whether the TypeScript package exposes either addition has **not** been
+> checked from this repository. Confirm both, then remove this note.
+
 > **Parity unverified for what 2.0 added.** `download_file_verified`,
 > `download_file_verified_to`, `neighbor_nodes_out` / `neighbor_nodes_in`, the
 > `Config`, `Io`, `ChecksumMismatch` and `SizeMismatch` error variants,

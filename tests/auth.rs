@@ -557,6 +557,7 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_stream_opens_the
             checksum: sha256(&bytes).to_vec(),
             chunk: bytes.clone(),
             request_id: "preflight-raw-key".to_string(),
+            ..UploadRequest::default()
         }]))
         .await
         .expect("the pre-flight refresh must let the raw upload through too");

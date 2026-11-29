@@ -40,22 +40,38 @@ no `npm` commands apply to this repo.
 Run all six before submitting changes. `.github/workflows/ci.yml` runs five of
 them as jobs of their own — `cargo build` has none, because
 `clippy --all-targets` and `cargo test` both compile everything it would — plus
-an MSRV check (`cargo check --lib --all-features --locked` on Rust
-1.88, which must match `rust-version` in `Cargo.toml`) and a package-contents
-check that asserts release step 4 below without waiting for a release.
+an MSRV job on Rust 1.85, which must match `rust-version` in `Cargo.toml`, and
+a package-contents check that asserts release step 4 below without waiting for
+a release.
+
+**The MSRV is a floor for consumers, not for this repository.** `rust-version`
+is the oldest Rust the crate builds and passes its tests on — 1.85, the 2024
+edition's own minimum — while `mise.toml` and every other CI job use the latest
+stable. `.cargo/config.toml` sets `resolver.incompatible-rust-versions =
+"allow"`, so `cargo update` keeps `Cargo.lock` on the newest release of every
+dependency; the MSRV job instead re-resolves with
+`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` and runs `cargo test` on
+1.85, which is what a consumer on that toolchain gets. Two consequences: keep
+each dependency requirement in `Cargo.toml` at the lowest version that works
+(raising `tonic` past 0.14.5 or `sha2` past 0.11.0 would raise the floor to
+1.88), and do not use a standard-library API stabilised after 1.85 — the MSRV
+job fails on either.
 
 Every job runs on a GitHub-hosted runner. This repository is public and accepts
 forks, so `pull_request` builds a fork's own workflow code, and both `build.rs`
 and `cargo test` execute repository code by design — on a persistent
 self-hosted runner that is arbitrary code execution on the organisation's
 hardware, with a filesystem and a build cache that outlive the job. Nothing in
-this crate needs a self-hosted runner: `protox` makes a bare Rust toolchain the
-whole requirement. Do not move CI back onto one without making the runners
+this crate needs a self-hosted runner: `protox` makes a Rust toolchain and the
+C compiler every hosted runner already has the whole requirement. Do not move CI back onto one without making the runners
 ephemeral and requiring approval for every outside contributor.
 
-**No system dependency is needed to build.** `build.rs` compiles
-`proto/upstream/v1/upstream.proto` with `protox`, a pure-Rust protobuf
-compiler, so there is no `protoc` binary to install and no `PROTOC`
+**No system dependency is needed to build beyond a C compiler.** `aws-lc-rs`,
+the one rustls crypto provider in the graph, compiles its C sources with the
+`cc` crate — no CMake on Linux, and no NASM on Windows, since rustls enables
+its prebuilt NASM objects. Every GitHub-hosted runner and docs.rs has one.
+`build.rs` compiles `proto/upstream/v1/upstream.proto` with `protox`, a
+pure-Rust protobuf compiler, so there is no `protoc` binary to install and no `PROTOC`
 environment variable to set — on a developer machine, in CI, or on docs.rs.
 `protox` also supplies the Google well-known types, which is why none are
 vendored under `proto/`. `build.rs` runs a second codegen pass into
@@ -207,7 +223,7 @@ only useful for documentation rendering changes.
 3. Run the six commands above; they must all pass.
 4. Check the package contents with `cargo package --list`: `docs/`,
    `CHANGELOG.md`, `README.md`, `build.rs` and `proto/` must be present, and
-   `.github`, `AGENTS.md`, `deny.toml` and `mise.toml` absent.
+   `.cargo`, `.github`, `AGENTS.md`, `deny.toml` and `mise.toml` absent.
 5. Merge to `main`, tag the merge commit `vX.Y.Z`, and push the tag.
 6. `cargo publish`.
 

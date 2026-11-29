@@ -1,0 +1,9 @@
+# Lets `cargo update` in this repository take the newest release of every
+# dependency even when it declares a `rust-version` above the crate's own
+# (see the comment on `rust-version` in Cargo.toml). Without it, edition 2024's
+# MSRV-aware resolver would hold Cargo.lock on releases old enough for Rust
+# 1.85. A consumer of the published crate never reads this file: their own
+# resolver picks versions for their toolchain. The `msrv` CI job overrides it
+# with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`.
+[resolver]
+incompatible-rust-versions = "allow"

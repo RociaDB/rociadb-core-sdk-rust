@@ -141,14 +141,20 @@ pub struct FileMetadata {
     /// nothing promises one on read, and a stored value that is not a 32-byte
     /// digest simply cannot match anything a verified download computes.
     pub checksum: Vec<u8>,
-    /// When this `file_id` was **first** uploaded, as the server formatted it.
+    /// When this `file_id` was **first** uploaded, as the server formatted it
+    /// — or the date its uploader supplied instead.
     ///
     /// Unchanged by a replacement: re-uploading an existing `file_id` moves
-    /// [`updated_at`](Self::updated_at) and leaves this alone.
+    /// [`updated_at`](Self::updated_at) and leaves this alone. The exception is
+    /// an upload that set its own dates with
+    /// [`FileUploadOptions::with_timestamps`] (a restore, typically): the
+    /// server stores those two strings as written, so both fields then say
+    /// what the uploader said, not when the bytes arrived.
     pub created_at: FileTimestamp,
     /// When this `file_id` was **most recently** uploaded, as the server
-    /// formatted it. Equal to [`created_at`](Self::created_at) until the file
-    /// is replaced.
+    /// formatted it — or the date its uploader supplied instead, as for
+    /// [`created_at`](Self::created_at). Equal to `created_at` until the file
+    /// is replaced, for a file whose dates the server stamped.
     pub updated_at: FileTimestamp,
 }
 
@@ -224,6 +230,15 @@ pub struct FileTimestamp {
     /// [`FileTimestamp::as_str`] is how it is read — one accessor rather than
     /// two ways to reach the same bytes.
     raw: String,
+}
+
+/// The timestamp's text, exactly as the server wrote it — what
+/// [`FileTimestamp::as_str`] borrows. This is what lets a [`FileMetadata`]
+/// read from one file feed [`FileUploadOptions::with_timestamps`] for another.
+impl From<FileTimestamp> for String {
+    fn from(timestamp: FileTimestamp) -> Self {
+        timestamp.raw
+    }
 }
 
 impl FileTimestamp {
@@ -499,7 +514,9 @@ fn parse_offset(rest: &[u8]) -> std::result::Result<i64, &'static str> {
 /// Whether `year` is a leap year in the proleptic Gregorian calendar: every
 /// fourth year, except centuries, except every fourth century.
 fn is_leap_year(year: u32) -> bool {
-    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+    // `%` rather than `u32::is_multiple_of`, which is stable only from Rust
+    // 1.87 — above this crate's `rust-version`.
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 /// How many days `month` has in `year`, or zero for a month number that does
@@ -596,6 +613,17 @@ pub struct FileUploadOptions {
     /// explicitly — and reuse the same value on a retry — so an upload
     /// replayed after a timeout is absorbed rather than performed twice.
     pub request_id: Option<String>,
+    /// The date the file was first written, in RFC 3339, to record instead of
+    /// the time of this upload. Set it together with
+    /// [`updated_at`](Self::updated_at) through
+    /// [`with_timestamps`](Self::with_timestamps); see that method for when to
+    /// and what the server checks. `None` — the default, and what a new file
+    /// wants — lets the server stamp the commit time.
+    pub created_at: Option<String>,
+    /// The date the file was last written, in RFC 3339, to record instead of
+    /// the time of this upload. Travels with [`created_at`](Self::created_at);
+    /// see [`with_timestamps`](Self::with_timestamps).
+    pub updated_at: Option<String>,
 }
 
 impl Default for FileUploadOptions {
@@ -604,6 +632,8 @@ impl Default for FileUploadOptions {
             content_type: DEFAULT_CONTENT_TYPE.to_string(),
             checksum: None,
             request_id: None,
+            created_at: None,
+            updated_at: None,
         }
     }
 }
@@ -633,6 +663,53 @@ impl FileUploadOptions {
     /// defaults](WriteOptions#idempotency-key-defaults).
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
+        self
+    }
+
+    /// Record `created_at` and `updated_at` as the file's dates instead of
+    /// the time of this upload.
+    ///
+    /// Leave them unset for a new file: the server then stamps the commit
+    /// time, which is what [`FileMetadata`] should say about a file written
+    /// now. Set them only to give a file back an age it had elsewhere — a
+    /// restore, or a copy from another installation, where the two values are
+    /// the [`FileMetadata`] that [`RociaDbClient::stat_file`] reported there:
+    ///
+    /// ```rust,no_run
+    /// # use rociadb_sdk::{FileUploadOptions, RociaDbBuilder};
+    /// # #[tokio::main]
+    /// # async fn main() -> rociadb_sdk::Result<()> {
+    /// # let source = RociaDbBuilder::new().disable_auth().build().await?;
+    /// # let target = source.clone();
+    /// let metadata = source.stat_file("tenant-1", "assets", "manual.pdf").await?;
+    /// let bytes = source.download_file("tenant-1", "assets", "manual.pdf").await?;
+    /// let options = FileUploadOptions::new()
+    ///     .with_content_type(metadata.content_type)
+    ///     .with_timestamps(metadata.created_at, metadata.updated_at);
+    /// target
+    ///     .upload_file("tenant-1", "assets", "manual.pdf", bytes, options)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The server stores both strings as written and hands them back from
+    /// `stat_file` unchanged, on a replacement too. It refuses the upload with
+    /// `INVALID_ARGUMENT`, on the first message and before any chunk is
+    /// written, when either value is not RFC 3339 or `created_at` is later
+    /// than `updated_at`; the SDK leaves those checks to the server rather
+    /// than run a second parser that might disagree with it. One setter takes
+    /// both because the server also refuses one without the other.
+    ///
+    /// A server older than rocia-db 1.0.0 ignores the two fields without an
+    /// error, and dates the file from the upload.
+    pub fn with_timestamps(
+        mut self,
+        created_at: impl Into<String>,
+        updated_at: impl Into<String>,
+    ) -> Self {
+        self.created_at = Some(created_at.into());
+        self.updated_at = Some(updated_at.into());
         self
     }
 }
@@ -671,6 +748,13 @@ pub struct FileStreamUploadOptions {
     /// explicitly — and reuse the same value on a retry — so an upload
     /// replayed after a timeout is absorbed rather than performed twice.
     pub request_id: Option<String>,
+    /// The date the file was first written, to record instead of the time of
+    /// this upload; `None` lets the server stamp the commit time. See
+    /// [`FileUploadOptions::with_timestamps`].
+    pub created_at: Option<String>,
+    /// The date the file was last written, to record instead of the time of
+    /// this upload; travels with [`created_at`](Self::created_at).
+    pub updated_at: Option<String>,
 }
 
 impl FileStreamUploadOptions {
@@ -683,6 +767,8 @@ impl FileStreamUploadOptions {
             checksum,
             content_type: DEFAULT_CONTENT_TYPE.to_string(),
             request_id: None,
+            created_at: None,
+            updated_at: None,
         }
     }
 
@@ -696,6 +782,20 @@ impl FileStreamUploadOptions {
     /// defaults](WriteOptions#idempotency-key-defaults).
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
+        self
+    }
+
+    /// Record `created_at` and `updated_at` as the file's dates instead of
+    /// the time of this upload. Leave them unset for a new file; see
+    /// [`FileUploadOptions::with_timestamps`] for when to set them and what
+    /// the server checks.
+    pub fn with_timestamps(
+        mut self,
+        created_at: impl Into<String>,
+        updated_at: impl Into<String>,
+    ) -> Self {
+        self.created_at = Some(created_at.into());
+        self.updated_at = Some(updated_at.into());
         self
     }
 }
@@ -716,7 +816,10 @@ impl RociaDbClient {
     /// - `content_type` and `checksum` on messages after the first are
     ///   ignored by the server and can be left empty;
     /// - `request_id`, if any, is read from the first message too; nothing
-    ///   is generated for you here, unlike every other write on this client.
+    ///   is generated for you here, unlike every other write on this client;
+    /// - `created_at` and `updated_at` stay empty unless the upload restores a
+    ///   file's dates, and then come together — see
+    ///   [`FileUploadOptions::with_timestamps`].
     ///
     /// A `chunk` over 1 MiB, a checksum of the wrong length, or a
     /// mismatched `size_bytes` all fail the upload outright with
@@ -878,17 +981,17 @@ impl RociaDbClient {
         // called. Every attempt sends the same `request_id`, which is what
         // makes the replay safe: the server treats the second attempt as the
         // same write as the first.
-        let requests = || {
-            stream::iter(chunk_upload_requests(
-                tenant_id.to_string(),
-                bucket.to_string(),
-                file_id.to_string(),
-                Arc::clone(&bytes),
-                options.content_type.clone(),
-                checksum,
-                request_id.clone(),
-            ))
+        let metadata = UploadMetadata {
+            tenant_id: tenant_id.to_string(),
+            bucket: bucket.to_string(),
+            file_id: file_id.to_string(),
+            content_type: options.content_type,
+            checksum,
+            request_id,
+            created_at: options.created_at.unwrap_or_default(),
+            updated_at: options.updated_at.unwrap_or_default(),
         };
+        let requests = || stream::iter(chunk_upload_requests(metadata.clone(), Arc::clone(&bytes)));
 
         let error = match self.upload_raw(requests()).await {
             Ok(()) => return Ok(()),
@@ -1059,14 +1162,19 @@ impl RociaDbClient {
         // the server has a complete stream and its verdict is the honest
         // answer. See the `Some(Err(..))` arm of `rechunk_upload_requests`.
         let error_slot: Arc<Mutex<Option<RociaDbError>>> = Arc::new(Mutex::new(None));
-        let requests = rechunk_upload_requests(
-            tenant_id.to_string(),
-            bucket.to_string(),
-            file_id.to_string(),
-            options.size_bytes,
-            options.content_type,
-            options.checksum,
+        let metadata = UploadMetadata {
+            tenant_id: tenant_id.to_string(),
+            bucket: bucket.to_string(),
+            file_id: file_id.to_string(),
+            content_type: options.content_type,
+            checksum: options.checksum,
             request_id,
+            created_at: options.created_at.unwrap_or_default(),
+            updated_at: options.updated_at.unwrap_or_default(),
+        };
+        let requests = rechunk_upload_requests(
+            metadata,
+            options.size_bytes,
             chunks,
             Arc::clone(&error_slot),
         );
@@ -1806,29 +1914,20 @@ impl VerifiedDownload {
 
 /// Lazily build the per-chunk `UploadRequest` sequence for `bytes`.
 ///
-/// Only the first request carries the file metadata (`tenant_id`,
-/// `bucket`, `file_id`, `size_bytes`, `content_type`, `checksum`,
-/// `request_id`): the server only reads those fields off the first message
-/// of the stream (see [`RociaDbClient::upload_file_stream`]), so building
-/// them for every chunk would just be wasted clones. Requests are produced
-/// on demand as the returned iterator is polled by the outgoing stream,
-/// never collected into a `Vec` up front.
-///
-/// `checksum` is `[u8; 32]` up to here and becomes a `Vec<u8>` only at the
-/// wire boundary, where the protobuf field demands one.
+/// Only the first request carries the file metadata (see [`UploadMetadata`]):
+/// the server only reads those fields off the first message of the stream
+/// (see [`RociaDbClient::upload_file_stream`]), so building them for every
+/// chunk would just be wasted clones. Requests are produced on demand as the
+/// returned iterator is polled by the outgoing stream, never collected into a
+/// `Vec` up front.
 ///
 /// `bytes` is an `Arc` so [`RociaDbClient::upload_file`] can build this
 /// sequence twice — once per attempt of its refresh-and-replay — without
 /// copying the file. Each chunk is still copied into its own `Vec<u8>`, because
 /// that is what the protobuf field is.
 fn chunk_upload_requests(
-    tenant_id: String,
-    bucket: String,
-    file_id: String,
+    metadata: UploadMetadata,
     bytes: Arc<Vec<u8>>,
-    content_type: String,
-    checksum: [u8; 32],
-    request_id: String,
 ) -> impl Iterator<Item = UploadRequest> {
     let size_bytes = bytes.len() as u64;
     // A zero-byte file still needs one message to carry the metadata, even
@@ -1839,35 +1938,29 @@ fn chunk_upload_requests(
         size_bytes.div_ceil(DEFAULT_CHUNK_SIZE as u64)
     };
 
-    let mut tenant_id = Some(tenant_id);
-    let mut bucket = Some(bucket);
-    let mut file_id = Some(file_id);
-    let mut content_type = Some(content_type);
-    let mut checksum = Some(checksum);
-    let mut request_id = Some(request_id);
-
+    let mut metadata = Some(metadata);
     (0..chunk_count).map(move |index| {
         let start = index as usize * DEFAULT_CHUNK_SIZE;
         let end = (start + DEFAULT_CHUNK_SIZE).min(bytes.len());
-        UploadRequest {
-            tenant_id: tenant_id.take().unwrap_or_default(),
-            bucket: bucket.take().unwrap_or_default(),
-            file_id: file_id.take().unwrap_or_default(),
-            size_bytes: if index == 0 { size_bytes } else { 0 },
-            content_type: content_type.take().unwrap_or_default(),
-            checksum: checksum
-                .take()
-                .map(|checksum| checksum.to_vec())
-                .unwrap_or_default(),
-            chunk: bytes[start..end].to_vec(),
-            request_id: request_id.take().unwrap_or_default(),
+        let chunk = bytes[start..end].to_vec();
+        match metadata.take() {
+            Some(metadata) => metadata.into_first_request(size_bytes, chunk),
+            None => UploadRequest {
+                chunk,
+                ..Default::default()
+            },
         }
     })
 }
 
-/// File metadata attached only to the first `UploadRequest` produced by
-/// [`rechunk_upload_requests`]; every later message leaves these fields at
-/// their protobuf default (see [`chunk_upload_requests`] for why).
+/// File metadata attached only to the first `UploadRequest` of an upload;
+/// every later message leaves these fields at their protobuf default (see
+/// [`chunk_upload_requests`] for why).
+///
+/// `checksum` is `[u8; 32]` up to here and becomes a `Vec<u8>` only at the
+/// wire boundary, in [`UploadMetadata::into_first_request`], where the
+/// protobuf field demands one.
+#[derive(Clone)]
 struct UploadMetadata {
     tenant_id: String,
     bucket: String,
@@ -1875,6 +1968,29 @@ struct UploadMetadata {
     content_type: String,
     checksum: [u8; 32],
     request_id: String,
+    /// Empty unless the caller set the file's dates: an empty string is how
+    /// the wire says "stamp the commit time".
+    created_at: String,
+    updated_at: String,
+}
+
+impl UploadMetadata {
+    /// The first message of the upload: every metadata field, the declared
+    /// total `size_bytes`, and the first `chunk` (empty for a zero-byte file).
+    fn into_first_request(self, size_bytes: u64, chunk: Vec<u8>) -> UploadRequest {
+        UploadRequest {
+            tenant_id: self.tenant_id,
+            bucket: self.bucket,
+            file_id: self.file_id,
+            size_bytes,
+            content_type: self.content_type,
+            checksum: self.checksum.to_vec(),
+            chunk,
+            request_id: self.request_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 /// Mutable state driving [`rechunk_upload_requests`]'s `stream::unfold`,
@@ -1964,16 +2080,7 @@ impl RechunkState {
     /// [`chunk_upload_requests`]'s `index == 0` special case).
     fn next_request(&mut self, chunk: Vec<u8>) -> UploadRequest {
         match self.metadata.take() {
-            Some(metadata) => UploadRequest {
-                tenant_id: metadata.tenant_id,
-                bucket: metadata.bucket,
-                file_id: metadata.file_id,
-                size_bytes: self.size_bytes,
-                content_type: metadata.content_type,
-                checksum: metadata.checksum.to_vec(),
-                chunk,
-                request_id: metadata.request_id,
-            },
+            Some(metadata) => metadata.into_first_request(self.size_bytes, chunk),
             None => UploadRequest {
                 chunk,
                 ..Default::default()
@@ -2071,15 +2178,9 @@ impl RechunkState {
 /// from a message, and an upload that writes nothing would never deliver
 /// it — the same rule [`chunk_upload_requests`] applies for a zero-byte
 /// in-memory buffer.
-#[allow(clippy::too_many_arguments)]
 fn rechunk_upload_requests<S>(
-    tenant_id: String,
-    bucket: String,
-    file_id: String,
+    metadata: UploadMetadata,
     size_bytes: u64,
-    content_type: String,
-    checksum: [u8; 32],
-    request_id: String,
     chunks: S,
     error_slot: Arc<Mutex<Option<RociaDbError>>>,
 ) -> impl Stream<Item = UploadRequest>
@@ -2095,14 +2196,7 @@ where
         total_written: 0,
         wrote_any: false,
         source_exhausted: false,
-        metadata: Some(UploadMetadata {
-            tenant_id,
-            bucket,
-            file_id,
-            content_type,
-            checksum,
-            request_id,
-        }),
+        metadata: Some(metadata),
         error_slot,
     };
 
@@ -2269,9 +2363,9 @@ mod tests {
         AsyncWrite, AsyncWriteExt, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_FILE_BYTES,
         DOWNLOAD_WRITE_CONTEXT, FILE_TIMESTAMP_CONTEXT, FileMetadata, FileStreamUploadOptions,
         FileTimestamp, FileUploadOptions, INLINE_CHECKSUM_LIMIT, MAX_PREALLOCATED_DOWNLOAD_BYTES,
-        MAX_QUOTED_TIMESTAMP_CHARS, RechunkState, VerifiedDownload, chunk_upload_requests,
-        days_from_civil, default_upload_file_request_id, is_leap_year, parse_rfc3339,
-        preallocated_download_capacity, rechunk_upload_requests, resolve_checksum,
+        MAX_QUOTED_TIMESTAMP_CHARS, RechunkState, UploadMetadata, VerifiedDownload,
+        chunk_upload_requests, days_from_civil, default_upload_file_request_id, is_leap_year,
+        parse_rfc3339, preallocated_download_capacity, rechunk_upload_requests, resolve_checksum,
         resolve_checksum_offloaded, validate_file_size,
     };
     use crate::pb::upstream::v1::{StatResponse, UploadRequest};
@@ -2290,6 +2384,22 @@ mod tests {
     /// as a constant — `[u8; 32]` carries it — but the tests still assert
     /// against the number itself.
     const CHECKSUM_LEN: usize = 32;
+
+    /// First-message metadata for tenant `tenant`, bucket `bucket`, file
+    /// `file`, an all-zero checksum and no dates: everything the chunking
+    /// tests do not vary.
+    fn test_metadata(content_type: String, request_id: String) -> UploadMetadata {
+        UploadMetadata {
+            tenant_id: "tenant".into(),
+            bucket: "bucket".into(),
+            file_id: "file".into(),
+            content_type,
+            checksum: [0u8; CHECKSUM_LEN],
+            request_id,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
 
     /// An [`AsyncWrite`] that takes `allowed` bytes and then fails every
     /// further write, standing in for the destination of a download running out
@@ -2406,13 +2516,8 @@ mod tests {
     fn upload_requests_chunk_at_exactly_one_mebibyte() {
         let bytes = vec![7u8; DEFAULT_CHUNK_SIZE + 10];
         let requests: Vec<_> = chunk_upload_requests(
-            "tenant".into(),
-            "bucket".into(),
-            "file".into(),
+            test_metadata("text/plain".into(), "stable-request".into()),
             Arc::new(bytes.clone()),
-            "text/plain".into(),
-            [0u8; CHECKSUM_LEN],
-            "stable-request".into(),
         )
         .collect();
 
@@ -2437,15 +2542,60 @@ mod tests {
     }
 
     #[test]
+    fn upload_dates_ride_on_the_first_message_only_on_both_upload_paths() {
+        let dated = UploadMetadata {
+            created_at: "2024-01-01T00:00:00Z".into(),
+            updated_at: "2024-02-01T00:00:00Z".into(),
+            ..test_metadata("text/plain".into(), "req".into())
+        };
+        let buffered: Vec<_> =
+            chunk_upload_requests(dated.clone(), Arc::new(vec![1u8; DEFAULT_CHUNK_SIZE + 1]))
+                .collect();
+        let error_slot: Arc<Mutex<Option<RociaDbError>>> = Arc::new(Mutex::new(None));
+        let streamed: Vec<UploadRequest> = block_on(
+            rechunk_upload_requests(
+                dated,
+                DEFAULT_CHUNK_SIZE as u64 + 1,
+                stream::iter(vec![chunk(vec![1u8; DEFAULT_CHUNK_SIZE + 1])]),
+                Arc::clone(&error_slot),
+            )
+            .collect::<Vec<_>>(),
+        );
+        for requests in [&buffered, &streamed] {
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].created_at, "2024-01-01T00:00:00Z");
+            assert_eq!(requests[0].updated_at, "2024-02-01T00:00:00Z");
+            assert!(requests[1].created_at.is_empty());
+            assert!(requests[1].updated_at.is_empty());
+        }
+    }
+
+    #[test]
+    fn upload_options_set_both_dates_together_and_default_to_neither() {
+        assert_eq!(FileUploadOptions::new().created_at, None);
+        assert_eq!(FileUploadOptions::new().updated_at, None);
+        let options = FileUploadOptions::new().with_timestamps("a", "b");
+        assert_eq!(options.created_at.as_deref(), Some("a"));
+        assert_eq!(options.updated_at.as_deref(), Some("b"));
+
+        let stream = FileStreamUploadOptions::new(0, [0u8; CHECKSUM_LEN]);
+        assert_eq!(stream.created_at, None);
+        let stream = stream.with_timestamps("a", "b");
+        assert_eq!(stream.created_at.as_deref(), Some("a"));
+        assert_eq!(stream.updated_at.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_file_timestamp_converts_into_its_raw_text() {
+        let text: String = FileTimestamp::new("2024-01-01 00:00:00").into();
+        assert_eq!(text, "2024-01-01 00:00:00");
+    }
+
+    #[test]
     fn empty_upload_still_emits_one_request() {
         let requests: Vec<_> = chunk_upload_requests(
-            "tenant".into(),
-            "bucket".into(),
-            "file".into(),
+            test_metadata(FileUploadOptions::default().content_type, "req".into()),
             Arc::new(Vec::new()),
-            FileUploadOptions::default().content_type,
-            [0u8; CHECKSUM_LEN],
-            "req".into(),
         )
         .collect();
         assert_eq!(requests.len(), 1);
@@ -2460,13 +2610,8 @@ mod tests {
     fn assert_chunking_matches_server_contract(total_bytes: usize) {
         let bytes = vec![9u8; total_bytes];
         let requests: Vec<_> = chunk_upload_requests(
-            "tenant".into(),
-            "bucket".into(),
-            "file".into(),
+            test_metadata("application/octet-stream".into(), "req".into()),
             Arc::new(bytes.clone()),
-            "application/octet-stream".into(),
-            [0u8; CHECKSUM_LEN],
-            "req".into(),
         )
         .collect();
 
@@ -2944,13 +3089,8 @@ mod tests {
         });
         let requests: Vec<UploadRequest> = block_on(
             rechunk_upload_requests(
-                "tenant".into(),
-                "bucket".into(),
-                "file".into(),
+                test_metadata("application/octet-stream".into(), "req".into()),
                 size_bytes,
-                "application/octet-stream".into(),
-                [0u8; CHECKSUM_LEN],
-                "req".into(),
                 source,
                 Arc::clone(&error_slot),
             )
@@ -3094,13 +3234,8 @@ mod tests {
         let error_slot: Arc<Mutex<Option<RociaDbError>>> = Arc::new(Mutex::new(None));
         let requests: Vec<UploadRequest> = block_on(
             rechunk_upload_requests(
-                "tenant".into(),
-                "bucket".into(),
-                "file".into(),
+                test_metadata("text/csv".into(), "caller-request-id".into()),
                 10,
-                "text/csv".into(),
-                [0u8; CHECKSUM_LEN],
-                "caller-request-id".into(),
                 stream::iter(vec![chunk(vec![1u8; 10])]),
                 Arc::clone(&error_slot),
             )

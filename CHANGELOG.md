@@ -181,9 +181,57 @@ the 1.0 names are gone, and the table below maps every one of them.
   `rt-multi-thread`, which moved to `[dev-dependencies]`. A consumer that
   relied on this crate enabling `rt-multi-thread` for them — through Cargo's
   feature unification — must now enable it on their own `tokio` dependency.
+- **`UploadRequest` gains `created_at` and `updated_at`**, from the
+  rocia-db 1.0.0 contract the `.proto` is now synced with. It is the
+  generated message `upload_file_stream` takes, so a struct literal that
+  names every field stops compiling: end it with `..UploadRequest::default()`,
+  which also keeps it compiling the next time the contract grows. Leave both
+  fields empty unless the upload restores a file's dates (see *Added*).
+- **`reqwest` 0.12 → 0.13.** `auth::fetch_token` and `auth::TokenManager::new`
+  take a `reqwest::Client`, so a caller who builds their own must build it from
+  `reqwest` 0.13. `RociaDbBuilder::build` is unaffected: it builds its own.
+- **The rustls crypto provider is `aws-lc-rs`, not `ring`**, for both the gRPC
+  channel (tonic's `tls-aws-lc`) and the OAuth2 client (reqwest 0.13's
+  `rustls`). Both use the process-wide `CryptoProvider` when the application
+  has installed one, and fall back to aws-lc-rs explicitly otherwise, so
+  nothing has to be installed, and an application that also enables rustls's
+  `ring` feature for its own use keeps working. Building aws-lc-rs needs a C
+  compiler, as `ring` did; on Linux no CMake, and on Windows no NASM. The
+  OAuth2 client now verifies certificates through `rustls-platform-verifier`
+  instead of loading the native roots itself: still the operating system's
+  trust store, which the gRPC channel also reads.
 
 ### Added
 
+- **Compatibility with rocia-db 1.0.0.** `proto/upstream/v1/upstream.proto`
+  is a byte-for-byte copy of the server's `proto/rocia/v1/rocia.proto` at
+  `v1.0.0`, which adds two things to the contract; both are now reachable.
+- **`DocumentPage::ids`**: the id each document on a `list_documents`,
+  `search_documents` or `query_documents` page is stored under, `ids[i]`
+  naming `items[i]`. The id lives in the document's key, not its body, so
+  this is the only way to learn it for a document whose JSON does not carry
+  it. Empty from a server older than 1.0.0, which does not send it; any
+  other length that does not match `items` is refused as
+  `RociaDbError::Decode` rather than mispaired.
+- **`FileUploadOptions::with_timestamps` and
+  `FileStreamUploadOptions::with_timestamps`**, with the `created_at` /
+  `updated_at` fields they set: record the dates a file had elsewhere — a
+  restore, a copy between installations — instead of the time of the
+  upload. Leave them unset for a new file. The server stores them as written
+  and `stat_file` returns them unchanged; it refuses a value that is not
+  RFC 3339, one without the other, or a `created_at` later than
+  `updated_at`, with `INVALID_ARGUMENT` before any chunk is written. A server
+  older than 1.0.0 ignores both silently. `impl From<FileTimestamp> for
+  String` lets a `FileMetadata` from `stat_file` feed them directly.
+- **The 1.0.0 `reason` values are documented**, on `RociaDbError::reason`
+  and in `docs/errors-and-retries.md`: `tenant_purging`,
+  `installation_purging` and `installation_purged` (`FAILED_PRECONDITION`),
+  `storage_quota_exceeded` and `disk_full` (`RESOURCE_EXHAUSTED`), and
+  `write_timeout`, `storage_unavailable` and `purge_marks_stale`
+  (`UNAVAILABLE`), with which of them to replay. `RetryPolicy`'s
+  `with_retry_unavailable` documentation now says that a server-side
+  `UNAVAILABLE` can follow a write that landed, which is why it only suits
+  writes with a caller-supplied `request_id`.
 - **`RociaDbBuilder::max_decoding_message_size`**, which lifts tonic's 4 MiB
   ceiling on a single decoded message. That ceiling was previously unreachable
   from the public API — `build_with_channel` does not help, because the limit
@@ -420,7 +468,7 @@ the 1.0 names are gone, and the table below maps every one of them.
   per-RPC failures, per-RPC delays and a recorder of every request and its
   `authorization` header.
 - `.github/workflows/ci.yml`: formatting, Clippy, tests, a documentation
-  build with `RUSTDOCFLAGS="-D warnings"`, an MSRV job on Rust 1.88, and a
+  build with `RUSTDOCFLAGS="-D warnings"`, an MSRV job on Rust 1.85, and a
   `cargo deny` job.
 - `deny.toml`: RustSec advisories, a permissive-only licence allow-list,
   duplicate and wildcard bans as warnings, and crates.io as the only allowed
@@ -480,11 +528,22 @@ the 1.0 names are gone, and the table below maps every one of them.
 - `README.md` is rewritten for the 2.0 API and cut from 1 159 lines to a
   quick start plus the conventions that apply everywhere; the reference
   material moved to `docs/`.
-- The minimum supported Rust version is **unchanged at 1.88** — 1.0.0 already
-  declared it. The `rust-version` field now carries a comment recording which
-  dependencies pin the floor (tonic, tonic-prost and tonic-prost-build all
-  declare 1.88; the `icu_*` crates reached through reqwest declare 1.86), and
-  CI checks it against the committed `Cargo.lock`.
+- **The minimum supported Rust version is lowered from 1.88 to 1.85**, the
+  oldest the 2024 edition allows, so the crate builds on every toolchain from
+  February 2025 on. A consumer needs to do nothing: their own MSRV-aware
+  resolver picks the newest release of each dependency that builds on their
+  toolchain. The floor is measured, not declared: CI re-resolves the
+  dependencies for 1.85 and runs the whole test suite on it. `u32::is_multiple_of`
+  (stable from 1.87) gave way to `%` in the leap-year check, and the `tonic`,
+  `reqwest` and `sha2` requirements stay at the lowest release that works
+  (`0.14.2`, `0.13`, `0.11`), since tonic 0.14.6+ and sha2 0.11.1+ need 1.88.
+  This repository's own `Cargo.lock` is not held back by the lower floor:
+  `.cargo/config.toml` lets `cargo update` take the newest release of
+  everything, and the development toolchain in `mise.toml` is the latest
+  stable.
+- `sha2` 0.10 → 0.11 and, at build time, `protox` 0.9 → 0.10. Neither appears
+  in a public signature; the `sha2` example in `docs/files.md` is unchanged and
+  compiles against 0.11.
 - `Cargo.toml`'s `exclude` list now also drops `.github`, `deny.toml` and
   `mise.toml` from the published package. `CHANGELOG.md` and `docs/` are
   deliberately included.

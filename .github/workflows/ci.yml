@@ -41,10 +41,11 @@ env:
 # `cargo test` execute repository code by design. On a persistent self-hosted
 # runner that is arbitrary code execution on the organisation's hardware, with a
 # filesystem and a `rust-cache` that outlive the job and can be poisoned for the
-# runs that follow, including the `msrv` job that validates `Cargo.lock`.
+# runs that follow, including the `msrv` job that proves the `rust-version` floor.
 # GitHub's own guidance is to use self-hosted runners only with private
-# repositories, for exactly this reason. Nothing here needs that runner: a bare
-# toolchain is the whole requirement, so the ephemeral hosted ones cost nothing
+# repositories, for exactly this reason. Nothing here needs that runner: a Rust
+# toolchain and the C compiler every hosted image ships are the whole
+# requirement, so the ephemeral hosted ones cost nothing
 # and close the hole. Do not move these jobs back without either making the
 # runners ephemeral or requiring approval for every outside contributor.
 #
@@ -98,17 +99,25 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: MSRV 1.88
+    name: MSRV 1.85
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # Must match `rust-version` in Cargo.toml. `--locked` is what makes this
-      # job meaningful: it checks the committed Cargo.lock, not whatever newer
-      # resolution a fresh update would pick.
-      - uses: dtolnay/rust-toolchain@1.88.0
+      # Must match `rust-version` in Cargo.toml. The committed Cargo.lock holds
+      # the newest release of every dependency (`.cargo/config.toml` lets it),
+      # most of which need a newer Rust, so this job does what a consumer on
+      # this toolchain gets: it re-resolves with the MSRV-aware `fallback`
+      # policy, which picks the newest release compatible with `rust-version`,
+      # then builds and runs the whole test suite against that resolution.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --lib --all-features --locked
+      - run: cargo update
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      - run: cargo test --all-features
 
   deny:
     name: cargo-deny
@@ -167,6 +176,10 @@ jobs:
           done
           if grep -q '^\.github/' "$packaged"; then
             echo "must not be published: .github/"
+            exit 1
+          fi
+          if grep -q '^\.cargo/' "$packaged"; then
+            echo "must not be published: .cargo/"
             exit 1
           fi
           echo "package contents look right:"

@@ -146,14 +146,18 @@ impl RetryPolicy {
 
     /// Also retry `UNAVAILABLE`, not just `ABORTED`.
     ///
-    /// `UNAVAILABLE` means the SDK could not reach a working server at all —
-    /// tonic reports a failed dial this way, and so does a server that is
-    /// restarting or draining. Retrying it is safe for a read, and safe for
-    /// a write **that carries a caller-supplied `request_id`**, since the
+    /// `UNAVAILABLE` means either that the SDK could not reach a working
+    /// server at all — tonic reports a failed dial this way, and so does a
+    /// server that is restarting or draining — or that the server could not
+    /// reach its own storage in time (`reason` `write_timeout`,
+    /// `storage_unavailable` or `purge_marks_stale`; see
+    /// [`RociaDbError::reason`]). Retrying it is safe for a read, and safe
+    /// for a write **that carries a caller-supplied `request_id`**, since the
     /// server's deduplication then recognizes a replay. Left at its `false`
     /// default, because for a write with an SDK-generated key a retry is a
     /// second, distinct write as far as the server is concerned, and the
-    /// original may well have been applied before the connection broke.
+    /// original may well have been applied — before the connection broke, or
+    /// before the server's storage write timed out.
     pub fn with_retry_unavailable(mut self, retry_unavailable: bool) -> Self {
         self.retry_unavailable = retry_unavailable;
         self
