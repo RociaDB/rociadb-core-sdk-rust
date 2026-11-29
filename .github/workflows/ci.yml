@@ -163,7 +163,7 @@ jobs:
             docs/pagination.md \
             docs/tenancy.md \
             docs/transport.md \
-            docs/typescript-parity.md
+            proto/CONTRACT
           do
             grep -qxF "$required" "$packaged" \
               || { echo "missing from the package: $required"; exit 1; }
@@ -182,5 +182,20 @@ jobs:
             echo "must not be published: .cargo/"
             exit 1
           fi
+          if grep -q '^scripts/' "$packaged"; then
+            echo "must not be published: scripts/"
+            exit 1
+          fi
           echo "package contents look right:"
           cat "$packaged"
+
+  # The .proto is copied from RociaDB/rociadb-sdks, the public home of the server
+  # contract; this fails when the copy drifts from the version in proto/CONTRACT.
+  # It needs no secret, so it also runs on pull requests from forks.
+  proto-contract:
+    name: Protobuf contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/check-proto.sh

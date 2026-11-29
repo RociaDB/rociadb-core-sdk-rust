@@ -17,10 +17,8 @@ This repository contains only the Rust SDK for RociaDB's gRPC services.
   published package.
 - `target/` — generated; keep it out of source changes.
 
-The Node.js/TypeScript SDK has moved to its own sibling repository
-([`rociadb-core-sdk-ts`](https://github.com/RociaDB/rociadb-core-sdk-ts)) and is
-no longer part of this checkout — there is no `typescript/` directory here, and
-no `npm` commands apply to this repo.
+- `scripts/check-proto.sh` — checks `proto/` against the published contract
+  (see *Protobuf* below). Not part of the published crate.
 
 ## Build, Test, and Development Commands
 
@@ -36,8 +34,10 @@ no `npm` commands apply to this repo.
   documentation locally. A broken intra-doc link fails the build.
 - `cargo deny check` runs the advisory, licence, ban, and source policy in
   `deny.toml`.
+- `scripts/check-proto.sh` checks that `proto/upstream/v1/upstream.proto` is
+  still the published contract (it fetches it, so it needs network access).
 
-Run all six before submitting changes. `.github/workflows/ci.yml` runs five of
+Run all seven before submitting changes. `.github/workflows/ci.yml` runs six of
 them as jobs of their own — `cargo build` has none, because
 `clippy --all-targets` and `cargo test` both compile everything it would — plus
 an MSRV job on Rust 1.85, which must match `rust-version` in `Cargo.toml`, and
@@ -220,22 +220,31 @@ only useful for documentation rendering changes.
    follows).
 2. Replace `Unreleased` with the release date in that version's `CHANGELOG.md`
    heading.
-3. Run the six commands above; they must all pass.
+3. Run the seven commands above; they must all pass.
 4. Check the package contents with `cargo package --list`: `docs/`,
    `CHANGELOG.md`, `README.md`, `build.rs` and `proto/` must be present, and
-   `.cargo`, `.github`, `AGENTS.md`, `deny.toml` and `mise.toml` absent.
+   `.cargo`, `.github`, `scripts`, `AGENTS.md`, `deny.toml` and `mise.toml`
+   absent.
 5. Merge to `main`, tag the merge commit `vX.Y.Z`, and push the tag.
 6. `cargo publish`.
 
 ## Protobuf
 
-Protobuf changes must originate in the canonical `proto/` here and be mirrored
-**byte for byte** into the sibling
-[`rociadb-core-sdk-ts`](https://github.com/RociaDB/rociadb-core-sdk-ts)
-repository's own copy. That repository uses TypeScript strict mode, two-space
-indentation, `camelCase` values, and `PascalCase` types, but none of its files
-live in this checkout. A new or changed RPC also needs its parity row checked
-in `docs/typescript-parity.md`.
+**Never edit `proto/upstream/v1/upstream.proto` here.** The server repository
+is private; its contract is published, one immutable file per server release, in
+[`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) (`proto/vX.Y.Z/rocia.proto`),
+and this crate's copy must stay byte-for-byte identical to the file for the
+version written in `proto/CONTRACT`. `scripts/check-proto.sh` (the
+`proto-contract` CI job) fails when it drifts.
+
+To adopt a new server contract: write the new version in `proto/CONTRACT`, copy
+the matching published file over `upstream.proto` without changing a byte, run
+the check, and wrap whatever the contract added. A change the contract needs
+belongs in the server repository first, then in `rociadb-sdks`, never here.
+
+This crate does not document other SDKs, and nothing here compares itself to
+them. Which SDK supports what, at which version, lives in `rociadb-sdks`; update
+this crate's row there when a release changes what it supports.
 
 ## Security & Configuration
 

@@ -5,6 +5,27 @@ All notable changes to this crate are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The `.proto` now comes from
+  [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)**, the public home of
+  the server's gRPC contract (the server repository is private), instead of this
+  crate being the copy other SDKs mirror. `proto/upstream/v1/upstream.proto` is
+  unchanged: it is byte for byte the published `proto/v1.0.0/rocia.proto`. The
+  new `proto/CONTRACT` file names that version (`1.0.0`), and a new
+  `proto-contract` CI job, running `scripts/check-proto.sh`, fails when the copy
+  drifts. `scripts/` is excluded from the published crate. Nothing changes for a
+  caller.
+
+### Removed
+
+- `docs/typescript-parity.md`, and every reference to it in the README, the
+  crate documentation and `docs/files.md`. This crate no longer documents other
+  SDKs: which SDK supports what, at which version, and how they differ, is listed
+  in `rociadb-sdks`.
+
 ## [2.0.0] - 2026-11-29
 
 A breaking release. The public API is restructured around one method per
