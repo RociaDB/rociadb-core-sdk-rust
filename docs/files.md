@@ -258,10 +258,8 @@ ended early, because they say what actually went wrong. It never holds more than
 one outgoing chunk's worth of bytes at a time, however the input happens to be
 sliced.
 
-**Naming trap when porting code between SDKs:** despite doing the
-re-chunking and the validation, this method is not called
-`upload_file_stream` — that name belongs to the raw escape hatch below. See
-[parity with the TypeScript SDK](typescript-parity.md).
+Despite doing the re-chunking and the validation, this method is not called
+`upload_file_stream` — that name belongs to the raw escape hatch below.
 
 ### `upload_file_stream` — the raw escape hatch
 

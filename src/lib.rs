@@ -177,8 +177,6 @@
 //!   and the tenant registry.
 //! - `docs/transport.md` — where TLS terminates, the timeouts, and bringing
 //!   your own [`Channel`].
-//! - `docs/typescript-parity.md` — the names and shapes that do not
-//!   translate mechanically to the TypeScript SDK.
 //!
 //! # Example project
 //!
@@ -272,8 +270,6 @@ mod guide_doctests {
     struct Tenancy;
     #[doc = include_str!("../docs/transport.md")]
     struct Transport;
-    #[doc = include_str!("../docs/typescript-parity.md")]
-    struct TypeScriptParity;
 }
 
 pub mod auth;
@@ -1771,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn default_connect_timeout_matches_the_typescript_sdk_default() {
+    fn default_connect_timeout_is_ten_seconds() {
         assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
     }
 

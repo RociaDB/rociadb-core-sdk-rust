@@ -11,13 +11,11 @@ Rust types (`serde_json::Value`, or any `Serialize` / `DeserializeOwned`
 type of their own) instead of hand-building protobuf messages.
 
 It speaks the gRPC contract of **rocia-db 1.0.0**: the `.proto` in
-[`proto/`](proto/) is a byte-for-byte copy of the server's at `v1.0.0`. An
+[`proto/`](proto/) is a byte-for-byte copy of the contract published in
+[`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for that server
+release, and [`proto/CONTRACT`](proto/CONTRACT) names the version. An
 older server still answers every call; it just leaves out what 1.0.0 added —
 document ids on listings, and caller-supplied file dates.
-
-The Node.js/TypeScript SDK lives in its own sibling repository
-([`rociadb-core-sdk-ts`](https://github.com/RociaDB/rociadb-core-sdk-ts)),
-not in this checkout — there is no `typescript/` directory here.
 
 ## Guides
 
@@ -29,8 +27,7 @@ The deep dives live in [`docs/`](docs/):
 [files](docs/files.md) ·
 [pagination](docs/pagination.md) ·
 [tenancy and authorization](docs/tenancy.md) ·
-[transport and TLS](docs/transport.md) ·
-[parity with the TypeScript SDK](docs/typescript-parity.md).
+[transport and TLS](docs/transport.md).
 
 ## Installation
 
