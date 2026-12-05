@@ -10,14 +10,17 @@ bookkeeping, and the file-upload wire contract, so callers work with plain
 Rust types (`serde_json::Value`, or any `Serialize` / `DeserializeOwned`
 type of their own) instead of hand-building protobuf messages.
 
-It speaks the gRPC contract of **rocia-db 1.1.0-rc.1**, a release
+It speaks the gRPC contract of **rocia-db 1.1.0-rc.2**, a release
 candidate: the `.proto` in [`proto/`](proto/) is a byte-for-byte copy of the
 contract published in [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)
 for that server release, and [`proto/CONTRACT`](proto/CONTRACT) names the
-version. A server older than 1.1.0-rc.1 answers every call but
-`shortest_path`, which it does not have and refuses with `UNIMPLEMENTED`; one
-older than 1.0.0 also leaves out what 1.0.0 added — document ids on listings,
-and caller-supplied file dates.
+version. A server older than 1.1.0-rc.2 has no path steps: it drops
+`ShortestPathOptions::steps` without an error and answers a plain shortest
+path over every label (see
+[Paths of a given shape](docs/graph.md#paths-of-a-given-shape)). One older than
+1.1.0-rc.1 answers every call but `shortest_path`, which it does not have and
+refuses with `UNIMPLEMENTED`; one older than 1.0.0 also leaves out what 1.0.0
+added — document ids on listings, and caller-supplied file dates.
 
 ## Guides
 
@@ -260,8 +263,8 @@ cost of `total_count`.
 Every public method returns `rociadb_sdk::Result<T>`, an alias for
 `std::result::Result<T, RociaDbError>`. `RociaDbError` is a `match`-able
 `#[non_exhaustive]` enum — `Status`, `Config`, `Connection`, `Auth`,
-`Encode`, `Decode`, `Io`, `Validation`, `ChecksumMismatch`, `SizeMismatch` —
-with
+`Encode`, `Decode`, `Io`, `Validation`, `ChecksumMismatch`, `SizeMismatch`,
+`PathLengthMismatch` — with
 `code()`, `reason()` and `status()` accessors plus predicates for the codes
 worth branching on:
 

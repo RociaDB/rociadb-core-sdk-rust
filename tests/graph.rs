@@ -1447,6 +1447,63 @@ async fn shortest_path_each_step_follows_edges_in_its_own_direction() {
 }
 
 #[tokio::test]
+async fn shortest_path_by_steps_breaks_ties_as_without_steps() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // Two teams lead to the user; by edge id, team `b` would come first.
+    // Between `x` and `y`, four edges: `ally`, `has` and `zeal` from x to y,
+    // and `has` from y to x.
+    seed_graph(
+        &client,
+        &["task", "a", "b", "user", "x", "y"],
+        &[
+            ("e1", "task", "b", "team"),
+            ("e2", "b", "user", "member"),
+            ("e3", "task", "a", "team"),
+            ("e4", "a", "user", "member"),
+            ("e5", "y", "x", "has"),
+            ("e6", "x", "y", "ally"),
+            ("e7", "x", "y", "zeal"),
+            ("e8", "x", "y", "has"),
+        ],
+    )
+    .await;
+
+    // The smallest sequence of node ids wins.
+    let found = path_by_steps(&client, "task", "user", ["team", "member"])
+        .await
+        .expect("the search must succeed")
+        .expect("both teams match");
+    assert_eq!(found.node_ids, vec!["task", "a", "user"]);
+    assert_eq!(found.edge_ids, vec!["e3", "e4"]);
+
+    // Between edges joining the same nodes, a step that accepts any label
+    // takes the smallest label; under ANY, at an equal label, the edge walked
+    // the way it points before the one walked backwards.
+    let any = PathStep::new().with_direction(PathDirection::Any);
+    let hop = |step: PathStep| {
+        let client = client.clone();
+        async move {
+            path_by_steps(&client, "x", "y", [step])
+                .await
+                .expect("the search must succeed")
+                .expect("edges join x and y")
+                .edge_ids
+        }
+    };
+    assert_eq!(hop(any.clone()).await, vec!["e6"], "`ally` sorts first");
+    assert_eq!(
+        hop(any.clone().with_label("has")).await,
+        vec!["e8"],
+        "x -> y forwards before y -> x backwards"
+    );
+    assert_eq!(
+        hop(PathStep::from("has").with_direction(PathDirection::In)).await,
+        vec!["e5"]
+    );
+}
+
+#[tokio::test]
 async fn shortest_path_steps_fix_the_length_beyond_the_default_hop_limit() {
     let server = FakeServer::start().await;
     let client = server.client().await;

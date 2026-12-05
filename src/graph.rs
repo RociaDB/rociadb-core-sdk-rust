@@ -329,8 +329,14 @@ pub struct ShortestPathOptions {
     /// The permission rule `task --team--> team --member--> user` is
     /// `["team", "member"]`: a path over other labels, however short, does
     /// not match it, which a single [`label`](ShortestPathOptions::label)
-    /// for every hop cannot express. Steps of one label each cost the server
-    /// no more than one label for the whole search.
+    /// for every hop cannot express.
+    ///
+    /// A step's label narrows each of the server's reads exactly as a label
+    /// does, but the search is not the same: it tracks every node at every
+    /// hop where it can stand, not once, and must run to exactly
+    /// `steps.len()` hops. On a graph with cycles it can therefore read more
+    /// adjacency entries than the shortest path with one label, and run into
+    /// the server's `limits.max_path_visited` where that search would not.
     ///
     /// The path is a walk: a node or an edge may come back at another hop
     /// (the same edge out and back, when the two steps' directions differ),
@@ -413,9 +419,10 @@ impl ShortestPathOptions {
 /// node and no edge. A path by [`steps`](ShortestPathOptions::steps) has one
 /// edge per step.
 ///
-/// An edge id says which edge was taken, not which way: under
-/// [`PathDirection::In`] every edge was walked backwards, and under
-/// [`PathDirection::Any`] each may have been walked either way.
+/// An edge id says which edge was taken, not which way: a hop under
+/// [`PathDirection::In`] — the search's, or its step's — walked its edge
+/// backwards, and one under [`PathDirection::Any`] may have walked it either
+/// way.
 /// [`RociaDbClient::get_edge`] returns an edge's endpoints when the
 /// orientation matters, and its label for a step that accepted any.
 #[non_exhaustive]
@@ -1818,19 +1825,24 @@ mod tests {
     #[test]
     fn a_path_by_steps_of_another_length_is_a_mismatch_not_a_path() {
         // An older server drops `steps` and answers the plain shortest path:
-        // shorter, longer, or the zero-hop path of `from == to`.
-        for hops in [0, 1, 3] {
-            let error = path_from_response(path_response(hops), 2)
+        // shorter, longer, or the zero-hop path of `from == to`. One step is
+        // checked as much as several.
+        for (steps, hops) in [(2, 0), (2, 1), (2, 3), (1, 0), (1, 2)] {
+            let error = path_from_response(path_response(hops), steps)
                 .expect_err("a path of another length than the steps must not pass");
             assert!(
                 matches!(
                     error,
-                    RociaDbError::PathLengthMismatch { expected: 2, actual } if actual == hops
+                    RociaDbError::PathLengthMismatch { expected, actual }
+                        if expected == steps && actual == hops
                 ),
-                "{hops} hops: {error:?}"
+                "{steps} steps, {hops} hops: {error:?}"
             );
             assert!(error.code().is_none());
         }
+        path_from_response(path_response(1), 1)
+            .expect("one hop for one step is a path of the shape asked for")
+            .expect("a non-empty response is a path");
     }
 
     #[test]
@@ -1915,11 +1927,17 @@ mod tests {
 
     #[test]
     fn steps_do_not_combine_with_a_label_or_waypoints() {
+        // One step is as much a path by steps as two.
+        for steps in [
+            ShortestPathOptions::new().with_steps(["team"]),
+            ShortestPathOptions::new().with_steps(["team", "member"]),
+        ] {
+            let message = step_validation_error(steps.clone().with_label("team"));
+            assert!(message.contains("label and steps"), "{message}");
+            let message = step_validation_error(steps.clone().with_via(["team:1"]));
+            assert!(message.contains("via and steps"), "{message}");
+        }
         let steps = ShortestPathOptions::new().with_steps(["team", "member"]);
-        let message = step_validation_error(steps.clone().with_label("team"));
-        assert!(message.contains("label and steps"), "{message}");
-        let message = step_validation_error(steps.clone().with_via(["team:1"]));
-        assert!(message.contains("via and steps"), "{message}");
         // A blank label is no filter, on the server as here: it combines.
         for blank in ["", "  "] {
             build_shortest_path_request(

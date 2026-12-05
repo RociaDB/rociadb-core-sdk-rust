@@ -71,7 +71,7 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// [`download_file_verified_to`](crate::RociaDbClient::download_file_verified_to),
 /// when the writer it is filling refuses a chunk or fails to flush.
 ///
-/// Two more variants carry no status for a different reason: the call
+/// Three more variants carry no status for a different reason: the call
 /// succeeded and the *data* it returned is wrong.
 /// [`RociaDbError::ChecksumMismatch`] and [`RociaDbError::SizeMismatch`] are
 /// raised only by the two verified downloads,
@@ -969,6 +969,26 @@ mod tests {
         );
         assert_eq!(error.code(), None);
         assert!(error.status().is_none());
+    }
+
+    #[test]
+    fn path_length_mismatch_names_both_counts_and_the_server_that_applies_steps() {
+        let error = RociaDbError::PathLengthMismatch {
+            expected: 3,
+            actual: 7,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("3 steps") && message.contains("7 hops"),
+            "both counts must be readable, each with its unit, got: {message}"
+        );
+        assert!(
+            message.contains("1.1.0-rc.2"),
+            "the message must name the server release that applies steps, got: {message}"
+        );
+        assert_eq!(error.code(), None);
+        assert!(error.status().is_none());
+        assert!(error.reason().is_none());
     }
 
     #[test]

@@ -323,7 +323,7 @@ which way it was walked; `get_edge` gives its endpoints when that matters.
 | --- | --- | --- |
 | `with_via(..)` | no waypoint | Nodes the path must go through, **in that order**: `from -> via[0] -> … -> to`, each leg as short as it can be. The server does not reorder them. A later leg can go back through a node an earlier one visited, so a node can appear twice. |
 | `with_label(..)` | every label | Only edges with this label, on every hop. An empty or whitespace-only label is no filter at all, the same as leaving it unset. |
-| `with_max_hops(..)` | the server's: 5, or its ceiling if lower | The longest path accepted, over all legs together. `0` is a `RociaDbError::Validation` before any call; above the server's ceiling (`limits.max_path_hops`, 10 by default) it is `INVALID_ARGUMENT`. |
+| `with_max_hops(..)` | the server's: 5, or its ceiling if lower; with steps, their number | The longest path accepted, over all legs together. `0` is a `RociaDbError::Validation` before any call; above the server's ceiling (`limits.max_path_hops`, 10 by default) it is `INVALID_ARGUMENT`. |
 | `with_direction(..)` | `PathDirection::Out` | `Out` follows each edge from its `from` to its `to`, `In` from its `to` to its `from`, `Any` either way, hop by hop. |
 | `with_steps(..)` | no fixed shape | One `PathStep` per hop, in order: exactly that many hops, each with its own label and direction. Replaces `with_label` and `with_via`. See [Paths of a given shape](#paths-of-a-given-shape). |
 
@@ -411,8 +411,11 @@ With steps:
   number of steps, a non-blank `with_label(..)`, or any waypoint is a
   `RociaDbError::Validation` before any call. More steps than the server's
   ceiling (10 by default) is `INVALID_ARGUMENT`.
-- Ties break as without steps, and a step with a label costs the server no
-  more than a label on the whole search.
+- Ties break as without steps. A step's label narrows each of the server's
+  reads as a label does, but the search tracks every node at every hop where
+  it can stand and runs to exactly that many hops: on a graph with cycles it
+  can read more entries than the same search with one label, and hit
+  `path_budget_exhausted` where that one would not.
 - The path carries no labels: a step with one already says it, and
   `get_edge` gives it for a step that accepted any.
 
