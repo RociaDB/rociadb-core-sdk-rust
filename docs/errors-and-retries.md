@@ -50,7 +50,7 @@ one call.
 | a `ClientTlsConfig` the endpoint rejects | `Config` |
 | a zero `connect_timeout`, `request_timeout` or `max_file_bytes` | `Config` |
 | a failed dial, a DNS failure, a refused connection | `Connection` |
-| a file over `max_file_bytes`, a zero page limit, a chunk stream whose length disagrees with the declared size | `Validation` |
+| a file over `max_file_bytes`, a zero page limit, a zero `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
 
 ### `Io`
 
@@ -128,6 +128,7 @@ only the `reason` says why — which decides what to do next. Branch on
 | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | the whole installation is being decommissioned | **no**, not here and not on another node of the same installation |
 | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | the write would take the installation past `limits.max_storage_bytes`; the message gives usage and quota in bytes | **not as is** — reads, deletes and writes that do not grow still pass, so free space first |
 | `RESOURCE_EXHAUSTED` | `disk_full` | a TiKV store is under its disk reserve and refuses every write, deletes included; reads pass | **not as is** — an operator has to add space |
+| `RESOURCE_EXHAUSTED` | `path_budget_exhausted` | a `shortest_path` search would read more adjacency entries than `limits.max_path_visited` (100 000 by default) | **not as is** — the same request on the same graph fails the same way; narrow it with a label, a lower `max_hops` or fewer waypoints |
 | `UNAVAILABLE` | `write_timeout` | a TiKV write did not finish within `purge.write_timeout_ms` (10 s by default) | **yes**, spaced, with the **same `request_id`**: the write may have landed |
 | `UNAVAILABLE` | `storage_unavailable` | the storage cluster did not answer — PD unreachable or leaderless, a store unreachable — after up to about thirty seconds | **yes**, spaced, with the **same `request_id`**: the write may have landed |
 | `UNAVAILABLE` | `purge_marks_stale` | this node has not been able to re-read the purge marks for too long and serves nothing until it does | **yes**, spaced, here or on another node |
@@ -300,8 +301,9 @@ seconds before answering, so give this policy a `max_delay` measured in
 seconds, not milliseconds. Nothing else is ever
 retried — replaying an `INVALID_ARGUMENT` or a `NOT_FOUND` would only turn
 one clear failure into several slow ones, a `FAILED_PRECONDITION` or a
-`RESOURCE_EXHAUSTED` would be refused the same way until an operator acts, and `UNAUTHENTICATED` is already
-refreshed and retried inside the client.
+`RESOURCE_EXHAUSTED` would be refused the same way until an operator acts (or,
+for `path_budget_exhausted`, until the search is narrowed), and
+`UNAUTHENTICATED` is already refreshed and retried inside the client.
 
 **Reuse one `request_id` across every attempt.** Because `ABORTED` never
 proves nothing was written, a retried write must carry the *same* key as the

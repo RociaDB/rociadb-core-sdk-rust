@@ -7,17 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`RociaDbClient::shortest_path`**, for the server's new `ShortestPath` RPC:
+  the path with the fewest hops between two nodes, found by the server in one
+  call over a single snapshot of the graph, instead of a `neighbors_out` call
+  per node visited. `shortest_path(tenant_id, graph, from, to,
+  ShortestPathOptions)` returns `Option<GraphPath>`: `None` when no path exists
+  within the hop limit, which is not an error, and otherwise the `node_ids` and
+  `edge_ids` in order, `from` first. `ShortestPathOptions` adds waypoints the
+  path goes through in order (`with_via`), a label every hop must carry
+  (`with_label`), a hop limit over the whole path (`with_max_hops`: the
+  server's 5 when unset, at most its `limits.max_path_hops`, 10 by default) and
+  a `PathDirection` (`Out`, the default, `In` or `Any`). A zero `max_hops` is a
+  `RociaDbError::Validation`, raised before any call. A missing `from`, `to` or
+  waypoint is `NOT_FOUND`; a search that outgrows the server's budget is
+  `RESOURCE_EXHAUSTED` with reason `path_budget_exhausted`. A server older than
+  rocia-db 1.1.0 does not have the RPC and answers `UNIMPLEMENTED`. See the
+  *Shortest path* section of `docs/graph.md`.
+
 ### Changed
 
+- **The crate speaks the rocia-db 1.1.0-rc.1 contract**, a server release
+  candidate: `proto/upstream/v1/upstream.proto` is byte for byte the published
+  `proto/v1.1.0-rc.1/rocia.proto`, which adds the `ShortestPath` RPC and the
+  `PathDirection` enum to rocia-db 1.0.0 and changes nothing else.
+  `proto/CONTRACT` reads `1.1.0-rc.1`, and `scripts/check-proto.sh` accepts a
+  pre-release version there. Every existing call behaves as before, against any
+  server.
 - **The `.proto` now comes from
   [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)**, the public home of
   the server's gRPC contract (the server repository is private), instead of this
-  crate being the copy other SDKs mirror. `proto/upstream/v1/upstream.proto` is
-  unchanged: it is byte for byte the published `proto/v1.0.0/rocia.proto`. The
-  new `proto/CONTRACT` file names that version (`1.0.0`), and a new
-  `proto-contract` CI job, running `scripts/check-proto.sh`, fails when the copy
-  drifts. `scripts/` is excluded from the published crate. Nothing changes for a
-  caller.
+  crate being the copy other SDKs mirror. The new `proto/CONTRACT` file names the
+  contract version the copy must match, and a new `proto-contract` CI job,
+  running `scripts/check-proto.sh`, fails when the copy drifts. `scripts/` is
+  excluded from the published crate. Nothing changes for a caller.
 
 ### Removed
 

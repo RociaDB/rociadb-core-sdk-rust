@@ -49,7 +49,8 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// [`RociaDbError::Connection`] is a genuine dial or transport failure
 /// (DNS, a refused connection, a TLS handshake);
 /// [`RociaDbError::Validation`] is a client-side *data* rule checked on a
-/// per-call argument (a zero page limit, a file over
+/// per-call argument (a zero page limit, a zero
+/// [`max_hops`](crate::ShortestPathOptions::max_hops), a file over
 /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), a chunk stream
 /// whose length disagrees with the declared size — the one `Validation` case
 /// raised *after* bytes have gone out, since the mismatch can only be seen by
@@ -259,11 +260,13 @@ pub enum RociaDbError {
     },
 
     /// A client-side rule about the *data* of one call was violated: a zero
-    /// page limit, a file over the client's
-    /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a chunk
-    /// stream whose total byte count does not match the declared `size_bytes`.
+    /// page limit, a zero
+    /// [`max_hops`](crate::ShortestPathOptions::max_hops), a file over the
+    /// client's [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a
+    /// chunk stream whose total byte count does not match the declared
+    /// `size_bytes`.
     ///
-    /// **The first two are raised before any network call; the chunk-stream
+    /// **The first three are raised before any network call; the chunk-stream
     /// mismatch is not.** A stream's total is only knowable by consuming it,
     /// so that variant can arrive after some — or all — of the file has
     /// already been sent, and the server may well have committed it. Do not
@@ -392,6 +395,7 @@ impl RociaDbError {
     /// | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | no: the installation is being decommissioned, on every node |
     /// | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | not as is: free space first |
     /// | `RESOURCE_EXHAUSTED` | `disk_full` | not as is: an operator has to add space |
+    /// | `RESOURCE_EXHAUSTED` | `path_budget_exhausted` | not as is: narrow the [`shortest_path`](crate::RociaDbClient::shortest_path) search |
     /// | `UNAVAILABLE` | `write_timeout`, `storage_unavailable` | yes, spaced, with the same `request_id`: the write may have landed |
     /// | `UNAVAILABLE` | `purge_marks_stale` | yes, spaced, here or on another node |
     ///

@@ -1,15 +1,21 @@
 //! Graph RPCs against the in-process server: node and edge round trips, the
 //! `(from, label, to)` uniqueness rule, the endpoint-existence rule,
 //! idempotent edge deletes, neighbor pagination in both directions, the two
-//! batch helpers, and both shapes of neighbor-node read — the paged
-//! `neighbor_nodes_*` and the unbounded `get_*_neighbor_nodes`.
+//! batch helpers, both shapes of neighbor-node read — the paged
+//! `neighbor_nodes_*` and the unbounded `get_*_neighbor_nodes` — and
+//! `shortest_path`, through the same scenarios the server's own
+//! `features/graph/shortest_path.feature` plays.
 
 mod support;
 
-use rociadb_sdk::{EdgeInput, NeighborNode, NodeInput, WriteOptions};
+use rociadb_sdk::{
+    EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, RetryPolicy, RociaDbClient,
+    RociaDbError, ShortestPathOptions, WriteOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use support::FakeServer;
+use std::time::Duration;
+use support::{FakeServer, MockIdp};
 use tonic::Code;
 
 const TENANT: &str = "tenant-1";
@@ -755,4 +761,532 @@ async fn list_tenants_reports_the_tenants_writes_registered() {
         tenants.items,
         vec!["tenant-1".to_string(), "tenant-2".to_string()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// shortest_path
+// ---------------------------------------------------------------------------
+
+/// Write `nodes`, then `edges` as `(edge_id, from, to, label)`, into
+/// [`GRAPH`] for [`TENANT`].
+async fn seed_graph(client: &RociaDbClient, nodes: &[&str], edges: &[(&str, &str, &str, &str)]) {
+    client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            nodes.iter().map(|node| NodeInput::new(*node, json!({}))),
+        )
+        .await
+        .expect("the nodes must be written");
+    client
+        .add_edges(
+            TENANT,
+            GRAPH,
+            edges.iter().map(|(edge_id, from, to, label)| {
+                EdgeInput::new(*edge_id, *from, *to, *label, json!({}))
+            }),
+        )
+        .await
+        .expect("the edges must be written");
+}
+
+/// The path `shortest_path` found, failing the test if it found none.
+async fn path(
+    client: &RociaDbClient,
+    from: &str,
+    to: &str,
+    options: ShortestPathOptions,
+) -> GraphPath {
+    client
+        .shortest_path(TENANT, GRAPH, from, to, options)
+        .await
+        .expect("the search must succeed")
+        .expect("a path must be found")
+}
+
+#[tokio::test]
+async fn shortest_path_returns_the_path_with_the_fewest_hops() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c", "d", "e"],
+        &[
+            ("e1", "a", "c", "knows"),
+            ("e2", "c", "e", "knows"),
+            ("e3", "e", "d", "knows"),
+            ("e4", "a", "b", "knows"),
+            ("e5", "b", "d", "knows"),
+        ],
+    )
+    .await;
+    server.clear_calls();
+
+    let found = path(&client, "a", "d", ShortestPathOptions::new()).await;
+    assert_eq!(found.node_ids, vec!["a", "b", "d"]);
+    assert_eq!(found.edge_ids, vec!["e4", "e5"]);
+
+    // Defaults leave every choice to the server, except the direction,
+    // which is always explicit.
+    let call = server.only_call("ShortestPath");
+    assert_eq!(call.str_field("tenant_id"), TENANT);
+    assert_eq!(call.str_field("graph"), GRAPH);
+    assert_eq!(call.str_field("from"), "a");
+    assert_eq!(call.str_field("to"), "d");
+    assert_eq!(call.field("via"), &json!([]));
+    assert_eq!(call.str_field("label"), "");
+    assert_eq!(
+        call.field("max_hops"),
+        &Value::Null,
+        "an unset max_hops must stay absent on the wire, not become 5"
+    );
+    assert_eq!(call.field("direction"), &json!(1), "PATH_DIRECTION_OUT");
+}
+
+#[tokio::test]
+async fn shortest_path_breaks_ties_on_the_smallest_sequence_of_nodes() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // Three paths of two hops. By edge id, a-m-z (e1, e2) would come first;
+    // by sequence of nodes, a-c-z does (c < m < q).
+    seed_graph(
+        &client,
+        &["a", "m", "c", "q", "z"],
+        &[
+            ("e1", "a", "m", "knows"),
+            ("e2", "m", "z", "knows"),
+            ("e3", "a", "c", "knows"),
+            ("e4", "c", "z", "knows"),
+            ("e5", "a", "q", "knows"),
+            ("e6", "q", "z", "knows"),
+        ],
+    )
+    .await;
+
+    let found = path(&client, "a", "z", ShortestPathOptions::new()).await;
+    assert_eq!(found.node_ids, vec!["a", "c", "z"]);
+    assert_eq!(found.edge_ids, vec!["e3", "e4"]);
+}
+
+#[tokio::test]
+async fn shortest_path_between_parallel_edges_takes_the_smaller_label_then_the_forward_one() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // Two edges a -> b, and one b -> a carrying the smaller label of the two.
+    seed_graph(
+        &client,
+        &["a", "b"],
+        &[
+            ("e1", "a", "b", "knows"),
+            ("e2", "a", "b", "likes"),
+            ("e3", "b", "a", "knows"),
+        ],
+    )
+    .await;
+
+    // Same nodes: the smaller label wins, so e1 rather than e2.
+    let out = path(&client, "a", "b", ShortestPathOptions::new()).await;
+    assert_eq!(out.edge_ids, vec!["e1"]);
+
+    // Same nodes and label under ANY: the edge walked the way it points
+    // (e1, a -> b) before the one walked backwards (e3, b -> a).
+    let any = path(
+        &client,
+        "a",
+        "b",
+        ShortestPathOptions::new().with_direction(PathDirection::Any),
+    )
+    .await;
+    assert_eq!(any.edge_ids, vec!["e1"]);
+
+    // From b to a, e3 is the one walked the way it points, ahead of e1
+    // walked backwards under the same label.
+    let back = path(
+        &client,
+        "b",
+        "a",
+        ShortestPathOptions::new().with_direction(PathDirection::Any),
+    )
+    .await;
+    assert_eq!(back.edge_ids, vec!["e3"]);
+}
+
+#[tokio::test]
+async fn shortest_path_with_a_label_only_follows_edges_of_that_label() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c"],
+        &[
+            ("e1", "a", "c", "knows"),
+            ("e2", "a", "b", "owns"),
+            ("e3", "b", "c", "owns"),
+        ],
+    )
+    .await;
+    server.clear_calls();
+
+    let found = path(
+        &client,
+        "a",
+        "c",
+        ShortestPathOptions::new().with_label("owns"),
+    )
+    .await;
+    assert_eq!(found.node_ids, vec!["a", "b", "c"]);
+    assert_eq!(found.edge_ids, vec!["e2", "e3"]);
+    assert_eq!(server.only_call("ShortestPath").str_field("label"), "owns");
+}
+
+#[tokio::test]
+async fn shortest_path_goes_through_its_waypoints_in_order() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c", "d"],
+        &[
+            ("e1", "a", "b", "knows"),
+            ("e2", "b", "c", "knows"),
+            ("e3", "c", "d", "knows"),
+            ("e4", "a", "d", "knows"),
+        ],
+    )
+    .await;
+    server.clear_calls();
+
+    // Without waypoints a-d is direct; with them, each leg is the shortest
+    // of its own: a-b, b-c, then c-d.
+    let found = path(
+        &client,
+        "a",
+        "d",
+        ShortestPathOptions::new().with_via(["b", "c"]),
+    )
+    .await;
+    assert_eq!(found.node_ids, vec!["a", "b", "c", "d"]);
+    assert_eq!(found.edge_ids, vec!["e1", "e2", "e3"]);
+    assert_eq!(
+        server.only_call("ShortestPath").field("via"),
+        &json!(["b", "c"]),
+        "the waypoints must reach the server in the caller's order"
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_repeats_a_node_a_later_leg_goes_back_through() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c"],
+        &[("e1", "a", "b", "knows"), ("e2", "b", "c", "knows")],
+    )
+    .await;
+
+    // The path is a walk: a-b-c to reach the waypoint, then back to b.
+    let found = path(
+        &client,
+        "a",
+        "b",
+        ShortestPathOptions::new()
+            .with_via(["c"])
+            .with_direction(PathDirection::Any),
+    )
+    .await;
+    assert_eq!(found.node_ids, vec!["a", "b", "c", "b"]);
+    assert_eq!(found.edge_ids, vec!["e1", "e2", "e2"]);
+}
+
+#[tokio::test]
+async fn shortest_path_in_follows_edges_backwards() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c"],
+        &[("e1", "a", "b", "knows"), ("e2", "b", "c", "knows")],
+    )
+    .await;
+    server.clear_calls();
+
+    // a -> b -> c, walked from c to a: the first hop, c to b, takes b -> c.
+    let found = path(
+        &client,
+        "c",
+        "a",
+        ShortestPathOptions::new().with_direction(PathDirection::In),
+    )
+    .await;
+    assert_eq!(found.node_ids, vec!["c", "b", "a"]);
+    assert_eq!(found.edge_ids, vec!["e2", "e1"]);
+    assert_eq!(
+        server.only_call("ShortestPath").field("direction"),
+        &json!(2),
+        "PATH_DIRECTION_IN"
+    );
+
+    // The same request the way the edges point finds nothing.
+    let out = client
+        .shortest_path(TENANT, GRAPH, "c", "a", ShortestPathOptions::new())
+        .await
+        .expect("the search must succeed");
+    assert_eq!(out, None);
+}
+
+#[tokio::test]
+async fn shortest_path_any_finds_what_out_cannot() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c"],
+        &[("e1", "a", "b", "knows"), ("e2", "c", "b", "knows")],
+    )
+    .await;
+    server.clear_calls();
+
+    let out = client
+        .shortest_path(TENANT, GRAPH, "a", "c", ShortestPathOptions::new())
+        .await
+        .expect("the search must succeed");
+    assert_eq!(out, None, "OUT, the default, cannot walk c -> b backwards");
+
+    let found = path(
+        &client,
+        "a",
+        "c",
+        ShortestPathOptions::new().with_direction(PathDirection::Any),
+    )
+    .await;
+    assert_eq!(found.node_ids, vec!["a", "b", "c"]);
+    assert_eq!(found.edge_ids, vec!["e1", "e2"]);
+    let calls = server.calls_for("ShortestPath");
+    assert_eq!(calls[1].field("direction"), &json!(3), "PATH_DIRECTION_ANY");
+}
+
+#[tokio::test]
+async fn shortest_path_from_a_node_to_itself_is_zero_hops() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a"], &[]).await;
+
+    let found = path(&client, "a", "a", ShortestPathOptions::new()).await;
+    assert_eq!(found.node_ids, vec!["a"]);
+    assert!(found.edge_ids.is_empty());
+}
+
+#[tokio::test]
+async fn shortest_path_between_unconnected_nodes_is_none_not_an_error() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a", "b"], &[]).await;
+
+    let found = client
+        .shortest_path(TENANT, GRAPH, "a", "b", ShortestPathOptions::new())
+        .await
+        .expect("no path is an answer, not an error");
+    assert_eq!(found, None);
+}
+
+#[tokio::test]
+async fn shortest_path_longer_than_max_hops_is_not_found() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c", "d"],
+        &[
+            ("e1", "a", "b", "knows"),
+            ("e2", "b", "c", "knows"),
+            ("e3", "c", "d", "knows"),
+        ],
+    )
+    .await;
+    server.clear_calls();
+
+    let too_short = client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            "a",
+            "d",
+            ShortestPathOptions::new().with_max_hops(2),
+        )
+        .await
+        .expect("the search must succeed");
+    assert_eq!(too_short, None);
+
+    // The limit is inclusive.
+    let found = path(
+        &client,
+        "a",
+        "d",
+        ShortestPathOptions::new().with_max_hops(3),
+    )
+    .await;
+    assert_eq!(found.node_ids, vec!["a", "b", "c", "d"]);
+    let calls = server.calls_for("ShortestPath");
+    assert_eq!(calls[0].field("max_hops"), &json!(2));
+    assert_eq!(calls[1].field("max_hops"), &json!(3));
+}
+
+#[tokio::test]
+async fn shortest_path_hop_limit_covers_every_leg_together() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b", "c"],
+        &[("e1", "a", "b", "knows"), ("e2", "b", "c", "knows")],
+    )
+    .await;
+
+    // Two legs of one hop each: 2 hops in all, so a limit of 1 finds
+    // nothing even though each leg fits in it alone.
+    let found = client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            "a",
+            "c",
+            ShortestPathOptions::new().with_via(["b"]).with_max_hops(1),
+        )
+        .await
+        .expect("the search must succeed");
+    assert_eq!(found, None);
+}
+
+#[tokio::test]
+async fn shortest_path_to_a_missing_node_is_not_found_naming_the_field() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a", "b"], &[("e1", "a", "b", "knows")]).await;
+
+    let error = client
+        .shortest_path(TENANT, GRAPH, "ghost", "b", ShortestPathOptions::new())
+        .await
+        .expect_err("a missing start node must fail");
+    assert!(error.is_not_found());
+    assert_eq!(error.reason(), Some("not_found"));
+
+    let error = client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            "a",
+            "b",
+            ShortestPathOptions::new().with_via(["ghost"]),
+        )
+        .await
+        .expect_err("a missing waypoint must fail");
+    assert!(error.is_not_found());
+    assert!(
+        error.to_string().contains("via[0]"),
+        "the message names the field, got: {error}"
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_does_not_cross_the_tenant_boundary() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a", "b"], &[("e1", "a", "b", "knows")]).await;
+
+    // tenant-2 sees not even the nodes: the answer is a missing node.
+    let error = client
+        .shortest_path("tenant-2", GRAPH, "a", "b", ShortestPathOptions::new())
+        .await
+        .expect_err("another tenant's nodes must not be found");
+    assert!(error.is_not_found());
+
+    let found = path(&client, "a", "b", ShortestPathOptions::new()).await;
+    assert_eq!(found.node_ids, vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn shortest_path_max_hops_above_the_server_ceiling_is_invalid_argument() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a", "b"], &[]).await;
+
+    // The ceiling is the server's (`limits.max_path_hops`, 10 by default)
+    // and configurable, so the SDK sends the value and lets it decide.
+    let error = client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            "a",
+            "b",
+            ShortestPathOptions::new().with_max_hops(11),
+        )
+        .await
+        .expect_err("a max_hops above the ceiling must fail");
+    assert!(error.is_invalid_argument());
+    assert_eq!(server.call_count("ShortestPath"), 1);
+}
+
+#[tokio::test]
+async fn shortest_path_zero_max_hops_is_rejected_before_any_call() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+
+    let error = client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            "a",
+            "b",
+            ShortestPathOptions::new().with_max_hops(0),
+        )
+        .await
+        .expect_err("max_hops 0 must be rejected");
+    assert!(matches!(error, RociaDbError::Validation(_)));
+    assert_eq!(
+        server.call_count("ShortestPath"),
+        0,
+        "nothing may reach the server"
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_refreshes_the_token_and_replays_once_on_unauthenticated() {
+    let idp = MockIdp::start().await;
+    let server = FakeServer::start().await;
+    let client = server.authenticated_client(&idp).await;
+    seed_graph(&client, &["a", "b"], &[("e1", "a", "b", "knows")]).await;
+    server.clear_calls();
+    server.fail_next("ShortestPath", 1, Code::Unauthenticated);
+
+    let found = path(&client, "a", "b", ShortestPathOptions::new()).await;
+    assert_eq!(found.edge_ids, vec!["e1"]);
+
+    assert_eq!(idp.requests(), 2, "exactly one refresh");
+    let calls = server.calls_for("ShortestPath");
+    assert_eq!(calls.len(), 2, "the call is issued twice, no more");
+    assert_eq!(calls[0].authorization.as_deref(), Some("Bearer token-1"));
+    assert_eq!(calls[1].authorization.as_deref(), Some("Bearer token-2"));
+}
+
+#[tokio::test]
+async fn shortest_path_aborted_is_replayed_by_retry() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a", "b"], &[("e1", "a", "b", "knows")]).await;
+    server.clear_calls();
+    server.fail_next("ShortestPath", 1, Code::Aborted);
+
+    let policy = RetryPolicy::new()
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(5));
+    let found = client
+        .retry(&policy, || {
+            client.shortest_path(TENANT, GRAPH, "a", "b", ShortestPathOptions::new())
+        })
+        .await
+        .expect("the replay must succeed")
+        .expect("a path must be found");
+    assert_eq!(found.node_ids, vec!["a", "b"]);
+    assert_eq!(server.call_count("ShortestPath"), 2);
 }
