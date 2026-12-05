@@ -58,6 +58,9 @@
 //!   write generates when you do not supply one.
 //! - [`NodeInput`] and [`EdgeInput`] carry one node or edge to write, by
 //!   name rather than as a run of same-typed positional arguments.
+//! - [`ShortestPathOptions`] carries the optional parts of a
+//!   [`shortest_path`](RociaDbClient::shortest_path) search: waypoints, a
+//!   label, a hop limit and a [`PathDirection`].
 //! - Reads that decode a payload are generic over the target type:
 //!   `get_document::<Product>(..)`, `get_node::<Value>(..)`,
 //!   `get_edge::<Weight>(..)`.
@@ -167,7 +170,7 @@
 //! - `docs/documents.md` — writes, reads, listings, queries, and what
 //!   `total_count` costs.
 //! - `docs/graph.md` — nodes, edges, the `(from, label, to)` uniqueness
-//!   rule, batches, and neighbor traversal.
+//!   rule, batches, neighbor traversal, and shortest paths.
 //! - `docs/files.md` — the upload wire contract, the three upload tiers,
 //!   verified downloads, and the metadata [`stat_file`](RociaDbClient::stat_file)
 //!   reports — including what its two [`FileTimestamp`]s do and do not promise.
@@ -296,7 +299,9 @@ pub use document::{
 };
 pub use error::{Result, RociaDbError};
 pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
-pub use graph::{Edge, EdgeInput, NeighborNode, NodeInput};
+pub use graph::{
+    Edge, EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, ShortestPathOptions,
+};
 /// Generated protobuf types that appear directly in a public method signature,
 /// re-exported here so callers can name them without depending on the crate's
 /// private `pb` module. The stability caveat in the crate documentation applies

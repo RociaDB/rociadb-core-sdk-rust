@@ -22,10 +22,16 @@
 //! never looks at the bytes, `created_at` / `updated_at` as RFC 3339 instants
 //! that a replacement upload moves forward unless the upload supplies its own
 //! (stored as written, and never parsed here), the `reason` trailing metadata
-//! the real server attaches to every error, and `request_id` deduplication
-//! across all seven write RPCs. It is not a RocksDB or a TiKV: no
-//! transactions, no indexes, no garbage collection, and nothing here proves
-//! anything about the real server's behaviour — only about the client's.
+//! the real server attaches to every error, `request_id` deduplication
+//! across all seven write RPCs, and `ShortestPath`: its waypoints, its three
+//! directions, its label filter, its hop limit (5 by default, at most 10, the
+//! real server's default ceiling), its tie-break among equally short paths,
+//! and the `NOT_FOUND` that names the missing field. Its search budget
+//! (`limits.max_path_visited`) is not modelled, so `RESOURCE_EXHAUSTED` only
+//! comes from [`FakeServer::fail_next`], without a `reason`. It is not a
+//! RocksDB or a TiKV: no transactions, no indexes, no garbage collection, and
+//! nothing here proves anything about the real server's behaviour — only
+//! about the client's.
 //!
 //! Deduplication is keyed on `(request_id, operation, target)`, exactly as the
 //! proto and `UploadRequest.request_id`'s generated documentation state it —
@@ -173,6 +179,15 @@ const TIMESTAMP_BASE_UNIX_SECONDS: i64 = 1_704_067_200;
 
 /// Seconds in a day, for the two timestamp formatters.
 const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Hop limit a `ShortestPath` request gets when it leaves `max_hops` unset,
+/// exactly as the real server (which lowers it to its ceiling if that is
+/// lower; here the ceiling is fixed above it).
+const DEFAULT_PATH_HOPS: u32 = 5;
+
+/// The real server's default `limits.max_path_hops`: the largest `max_hops`,
+/// and the most waypoints, a `ShortestPath` request may carry.
+const PATH_HOPS_CEILING: u32 = 10;
 
 /// One recorded call, as the server saw it.
 #[derive(Debug, Clone)]
@@ -1463,6 +1478,201 @@ impl GraphService for FakeService {
             page: page_response(next_cursor),
         }))
     }
+
+    async fn shortest_path(
+        &self,
+        request: Request<pb::ShortestPathRequest>,
+    ) -> Result<Response<pb::ShortestPathResponse>, Status> {
+        self.enter_unary("ShortestPath", &request).await?;
+        let request = request.into_inner();
+        // The checks the real server makes before it reads anything, in its
+        // order and with its messages. Identifier syntax is not checked, as
+        // nowhere else in this harness.
+        let max_hops = match request.max_hops {
+            None => DEFAULT_PATH_HOPS.min(PATH_HOPS_CEILING),
+            Some(0) => return Err(invalid_argument("max_hops must be >= 1")),
+            Some(hops) if hops > PATH_HOPS_CEILING => {
+                return Err(invalid_argument(format!(
+                    "max_hops must be <= {PATH_HOPS_CEILING}"
+                )));
+            }
+            Some(hops) => hops,
+        };
+        if request.via.len() > PATH_HOPS_CEILING as usize {
+            return Err(invalid_argument(format!(
+                "via must hold at most {PATH_HOPS_CEILING} waypoints"
+            )));
+        }
+        // UNSPECIFIED is OUT; a value outside the enum is refused, never
+        // folded into OUT.
+        let direction = match pb::PathDirection::try_from(request.direction) {
+            Ok(pb::PathDirection::Unspecified | pb::PathDirection::Out) => HopRule::Out,
+            Ok(pb::PathDirection::In) => HopRule::In,
+            Ok(pb::PathDirection::Any) => HopRule::Any,
+            Err(_) => return Err(invalid_argument("unknown path direction")),
+        };
+        let label = (!request.label.trim().is_empty()).then_some(request.label.as_str());
+
+        let state = self.lock();
+        let key = (request.tenant_id.clone(), request.graph.clone());
+        // Every stop must be a node, checked from, then each waypoint, then
+        // to; the message names the field, never the id.
+        let nodes = state.nodes.get(&key);
+        let mut stops = vec![("from".to_string(), request.from.as_str())];
+        stops.extend(
+            request
+                .via
+                .iter()
+                .enumerate()
+                .map(|(index, waypoint)| (format!("via[{index}]"), waypoint.as_str())),
+        );
+        stops.push(("to".to_string(), request.to.as_str()));
+        for (field, node_id) in &stops {
+            if !nodes.is_some_and(|nodes| nodes.contains_key(*node_id)) {
+                return Err(not_found(format!("node named by `{field}` not found")));
+            }
+        }
+
+        let hops = hop_map(state.edges.get(&key), label, direction);
+        let mut node_ids = vec![request.from.clone()];
+        let mut edge_ids = Vec::new();
+        let mut remaining = max_hops as usize;
+        for leg in stops.windows(2) {
+            let (start, end) = (leg[0].1, leg[1].1);
+            let Some((leg_nodes, leg_edges)) = shortest_leg(&hops, start, end, remaining) else {
+                // No path within the limit is an answer: two empty lists.
+                return Ok(Response::new(pb::ShortestPathResponse::default()));
+            };
+            remaining -= leg_edges.len();
+            node_ids.extend(leg_nodes.into_iter().skip(1));
+            edge_ids.extend(leg_edges);
+        }
+        Ok(Response::new(pb::ShortestPathResponse {
+            node_ids,
+            edge_ids,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShortestPath search
+// ---------------------------------------------------------------------------
+
+/// Which way a `ShortestPath` hop may follow an edge.
+#[derive(Debug, Clone, Copy)]
+enum HopRule {
+    Out,
+    In,
+    Any,
+}
+
+/// One hop a search may take out of a node.
+#[derive(Debug, Clone)]
+struct Hop {
+    /// The node the hop reaches.
+    to: String,
+    label: String,
+    /// `true` when the hop follows the edge the way it points.
+    forward: bool,
+    edge_id: String,
+}
+
+/// Every hop the search may take, keyed by the node it leaves: under OUT an
+/// edge `a -> b` is a hop from `a` to `b`, under IN a hop from `b` to `a`,
+/// and under ANY both.
+fn hop_map(
+    edges: Option<&BTreeMap<String, StoredEdge>>,
+    label: Option<&str>,
+    rule: HopRule,
+) -> BTreeMap<String, Vec<Hop>> {
+    let mut hops: BTreeMap<String, Vec<Hop>> = BTreeMap::new();
+    for (edge_id, edge) in edges.into_iter().flatten() {
+        if label.is_some_and(|label| edge.label != label) {
+            continue;
+        }
+        let mut add = |from: &str, to: &str, forward: bool| {
+            hops.entry(from.to_string()).or_default().push(Hop {
+                to: to.to_string(),
+                label: edge.label.clone(),
+                forward,
+                edge_id: edge_id.clone(),
+            });
+        };
+        if matches!(rule, HopRule::Out | HopRule::Any) {
+            add(&edge.from, &edge.to, true);
+        }
+        if matches!(rule, HopRule::In | HopRule::Any) {
+            add(&edge.to, &edge.from, false);
+        }
+    }
+    hops
+}
+
+/// One leg of a `ShortestPath`: the shortest walk from `start` to `end` of at
+/// most `budget` hops, as `(node_ids, edge_ids)`, or `None` when there is
+/// none.
+///
+/// Exact rather than fast, since a test graph has a handful of nodes: a
+/// breadth-first search *backwards* from `end` gives every node's distance to
+/// it, then the walk is rebuilt forwards from `start`, taking at each step
+/// the hop that stays on a shortest path with the smallest next node, then
+/// the smallest label, then an edge walked the way it points before one
+/// walked backwards. Choosing the smallest next node at every step is what
+/// yields the lexicographically smallest node sequence among the shortest
+/// ones — the real server's tie-break.
+fn shortest_leg(
+    hops: &BTreeMap<String, Vec<Hop>>,
+    start: &str,
+    end: &str,
+    budget: usize,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut predecessors: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (from, outgoing) in hops {
+        for hop in outgoing {
+            predecessors
+                .entry(hop.to.as_str())
+                .or_default()
+                .push(from.as_str());
+        }
+    }
+    let mut distance: BTreeMap<&str, usize> = BTreeMap::from([(end, 0)]);
+    let mut frontier = VecDeque::from([end]);
+    while let Some(node) = frontier.pop_front() {
+        let next = distance[node] + 1;
+        if next > budget {
+            continue;
+        }
+        for &previous in predecessors.get(node).into_iter().flatten() {
+            if !distance.contains_key(previous) {
+                distance.insert(previous, next);
+                frontier.push_back(previous);
+            }
+        }
+    }
+    let mut left = *distance.get(start)?;
+    let mut node_ids = vec![start.to_string()];
+    let mut edge_ids = Vec::new();
+    let mut current = start.to_string();
+    while left > 0 {
+        let hop = hops
+            .get(&current)
+            .into_iter()
+            .flatten()
+            .filter(|hop| distance.get(hop.to.as_str()) == Some(&(left - 1)))
+            .min_by(|a, b| {
+                (a.to.as_str(), a.label.as_str(), !a.forward).cmp(&(
+                    b.to.as_str(),
+                    b.label.as_str(),
+                    !b.forward,
+                ))
+            })
+            .expect("a node at distance d > 0 has a hop to one at distance d - 1");
+        node_ids.push(hop.to.clone());
+        edge_ids.push(hop.edge_id.clone());
+        current = hop.to.clone();
+        left -= 1;
+    }
+    Some((node_ids, edge_ids))
 }
 
 // ---------------------------------------------------------------------------

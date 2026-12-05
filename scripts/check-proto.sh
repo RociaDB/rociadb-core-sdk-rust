@@ -10,8 +10,10 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 copy="$root/proto/upstream/v1/upstream.proto"
 contract="$(tr -d '[:space:]' < "$root/proto/CONTRACT")"
-if [[ ! "$contract" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "proto/CONTRACT must hold a version like 1.0.0, got: '$contract'" >&2
+# A release (1.1.0) or a release candidate (1.1.0-rc.1): rociadb-sdks publishes
+# both, each under proto/v<version>/.
+if [[ ! "$contract" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+  echo "proto/CONTRACT must hold a version like 1.0.0 or 1.1.0-rc.1, got: '$contract'" >&2
   exit 1
 fi
 path="proto/v${contract}/rocia.proto"

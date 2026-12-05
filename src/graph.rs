@@ -1,14 +1,17 @@
 //! Graph node and edge operations: single-item reads and writes, batch
-//! upserts with bounded concurrency, and paginated neighbor traversal.
+//! upserts with bounded concurrency, paginated neighbor traversal, and the
+//! server-side shortest path search.
 //!
 //! The types this module defines are re-exported at the crate root
 //! ([`crate::NodeInput`], [`crate::EdgeInput`], [`crate::Edge`],
-//! [`crate::NeighborNode`]), and the RPCs are inherent methods on
-//! [`RociaDbClient`].
+//! [`crate::NeighborNode`], [`crate::ShortestPathOptions`],
+//! [`crate::PathDirection`], [`crate::GraphPath`]), and the RPCs are inherent
+//! methods on [`RociaDbClient`].
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
     AddEdgeRequest, DeleteEdgeRequest, GetEdgeRequest, GetEdgeResponse, GetNodeRequest,
-    ListGraphsRequest, ListNodesRequest, NeighborsInRequest, NeighborsOutRequest, PutNodeRequest,
+    ListGraphsRequest, ListNodesRequest, NeighborsInRequest, NeighborsOutRequest,
+    PathDirection as WirePathDirection, PutNodeRequest, ShortestPathRequest, ShortestPathResponse,
 };
 use crate::{
     CONCURRENT_REQUESTS, DEFAULT_PAGE_SIZE, Neighbor, Page, Result, RociaDbClient, RociaDbError,
@@ -180,6 +183,124 @@ impl EdgeInput {
     }
 }
 
+/// Which way [`RociaDbClient::shortest_path`] follows edges, for the whole
+/// search: every hop of every leg uses the same rule.
+///
+/// The server rejects a direction it does not know with `INVALID_ARGUMENT`
+/// rather than falling back to [`PathDirection::Out`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PathDirection {
+    /// Each hop follows an edge the way it points, from its `from` to its
+    /// `to` — the index [`RociaDbClient::neighbors_out`] reads. The default.
+    #[default]
+    Out,
+    /// Each hop follows an edge backwards, from its `to` to its `from` — the
+    /// index [`RociaDbClient::neighbors_in`] reads. A path from `a` to `c`
+    /// over the edges `a -> b -> c` therefore exists from `c` to `a`, not
+    /// from `a` to `c`.
+    In,
+    /// Each hop follows an edge either way, chosen hop by hop, as if the
+    /// graph were undirected.
+    Any,
+}
+
+/// Optional parameters of [`RociaDbClient::shortest_path`]. Every field
+/// left at its default asks for the plain shortest path from `from` to `to`:
+/// no waypoint, every label, the server's default hop limit, edges followed
+/// the way they point.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShortestPathOptions {
+    /// Waypoints the path must go through, **in this order**: the path runs
+    /// `from -> via[0] -> … -> via[n-1] -> to`, each leg as short as it can
+    /// be. Empty for a direct path. Each waypoint must exist as a node, or
+    /// the call fails with `NOT_FOUND`. The server accepts at most its
+    /// `limits.max_path_hops` waypoints (10 by default), and refuses more
+    /// with `INVALID_ARGUMENT`. A waypoint equal to the stop before it adds a
+    /// leg of zero hops.
+    pub via: Vec<String>,
+    /// Only follow edges with this label, on every hop. `None` follows
+    /// edges of every label, and so does an empty or whitespace-only label:
+    /// the server reads a blank label as no filter, and no edge can carry
+    /// one, since `add_edge` refuses a blank label.
+    pub label: Option<String>,
+    /// Longest path to accept, in hops, counted over the whole path and
+    /// every leg of it. `None` leaves it to the server: 5, or its
+    /// `limits.max_path_hops` ceiling if that is lower. `Some(0)` is
+    /// rejected locally with [`RociaDbError::Validation`]; a value above the
+    /// server's ceiling (10 by default, and configurable, so not checked
+    /// here) is rejected by the server with `INVALID_ARGUMENT`.
+    pub max_hops: Option<u32>,
+    /// Which way to follow edges; [`PathDirection::Out`] by default.
+    pub direction: PathDirection,
+}
+
+impl ShortestPathOptions {
+    /// Options with every field at its default: no waypoint, every label,
+    /// the server's default hop limit, [`PathDirection::Out`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the waypoints, in the order the path must visit them; see
+    /// [`ShortestPathOptions::via`]. Replaces any set before.
+    pub fn with_via<I, S>(mut self, via: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.via = via.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Only follow edges with `label`; see [`ShortestPathOptions::label`],
+    /// including what a blank label does.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Accept a path of at most `max_hops` hops; see
+    /// [`ShortestPathOptions::max_hops`].
+    pub fn with_max_hops(mut self, max_hops: u32) -> Self {
+        self.max_hops = Some(max_hops);
+        self
+    }
+
+    /// Follow edges in `direction`; see [`PathDirection`].
+    pub fn with_direction(mut self, direction: PathDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+}
+
+/// A path found by [`RociaDbClient::shortest_path`]: the nodes it visits and
+/// the edges it takes, in order from `from` to `to`.
+///
+/// The server's contract makes `node_ids` one longer than `edge_ids`, with
+/// `node_ids[0]` the `from` of the request, the last node its `to`, and
+/// `edge_ids[i]` the edge between `node_ids[i]` and `node_ids[i + 1]`. A
+/// path of zero hops — `from == to` with no waypoint — is the one node and no
+/// edge.
+///
+/// An edge id says which edge was taken, not which way: under
+/// [`PathDirection::In`] every edge was walked backwards, and under
+/// [`PathDirection::Any`] each may have been walked either way.
+/// [`RociaDbClient::get_edge`] returns an edge's endpoints when the
+/// orientation matters.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphPath {
+    /// Ids of the nodes visited, `from` first and `to` last. A node can
+    /// appear more than once when a later leg goes back through it: with
+    /// waypoints, the path is a walk, not necessarily a simple path.
+    pub node_ids: Vec<String>,
+    /// Ids of the edges taken, one per hop: `edge_ids[i]` connects
+    /// `node_ids[i]` and `node_ids[i + 1]`. Empty for a path of zero hops.
+    pub edge_ids: Vec<String>,
+}
+
 #[derive(Clone, Copy)]
 enum NeighborDirection {
     Outgoing,
@@ -283,6 +404,69 @@ fn build_add_edge_requests(
         .into_iter()
         .map(|edge| build_add_edge_request(tenant_id, graph, edge))
         .collect()
+}
+
+/// The wire value of a [`PathDirection`]. The SDK always sends an explicit
+/// direction, never `PATH_DIRECTION_UNSPECIFIED`: the server reads that as
+/// `OUT` today, and sending `OUT` itself keeps the request saying what it
+/// means.
+fn wire_path_direction(direction: PathDirection) -> i32 {
+    let wire = match direction {
+        PathDirection::Out => WirePathDirection::Out,
+        PathDirection::In => WirePathDirection::In,
+        PathDirection::Any => WirePathDirection::Any,
+    };
+    wire as i32
+}
+
+/// Build the `ShortestPathRequest` for [`RociaDbClient::shortest_path`].
+/// Pulled out as a pure, network-free function for the same reason as
+/// [`build_add_edge_request`]: `from`, `to`, the waypoints and the label are
+/// all same-typed strings, and a swap among them would still compile.
+///
+/// Rejects `max_hops == Some(0)` here, as [`crate::page_request`] rejects a
+/// zero page limit: the server would refuse it with `INVALID_ARGUMENT`, and
+/// the caller gets the same answer without the round trip. The upper bound
+/// is the server's configurable `limits.max_path_hops`, so it is left to the
+/// server. `max_hops == None` stays absent on the wire — not 5 — so that the
+/// server's own rule applies: 5, or its ceiling if an operator set that
+/// lower, where an explicit 5 would be refused.
+fn build_shortest_path_request(
+    tenant_id: &str,
+    graph: &str,
+    from: &str,
+    to: &str,
+    options: ShortestPathOptions,
+) -> Result<ShortestPathRequest> {
+    if options.max_hops == Some(0) {
+        return Err(RociaDbError::validation(
+            "max_hops must be greater than zero",
+        ));
+    }
+    Ok(ShortestPathRequest {
+        tenant_id: tenant_id.to_string(),
+        graph: graph.to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        via: options.via,
+        label: options.label.unwrap_or_default(),
+        max_hops: options.max_hops,
+        direction: wire_path_direction(options.direction),
+    })
+}
+
+/// Turn a `ShortestPathResponse` into the path it carries, or `None` when it
+/// carries none. The server answers "no path within the hop limit" with two
+/// empty lists, while a path always holds at least its `from` node, so an
+/// empty `node_ids` is the one signal of "no path".
+fn path_from_response(response: ShortestPathResponse) -> Option<GraphPath> {
+    if response.node_ids.is_empty() {
+        return None;
+    }
+    Some(GraphPath {
+        node_ids: response.node_ids,
+        edge_ids: response.edge_ids,
+    })
 }
 
 /// Split an ordered batch into groups sharing the same `key`, preserving
@@ -734,6 +918,86 @@ impl RociaDbClient {
         })
     }
 
+    /// Find a shortest path, in hops, from `from` to `to`, computed by the
+    /// server in a single call.
+    ///
+    /// Returns `Ok(None)` when no path exists within the hop limit — an
+    /// answer, not an error — and `Ok(Some(path))` otherwise; see
+    /// [`GraphPath`] for its shape. `from == to` with no waypoint is a path
+    /// of zero hops: `Some`, with one node and no edge.
+    ///
+    /// [`ShortestPathOptions`] carries the rest: waypoints the path must go
+    /// through in order, a label every hop must carry, a hop limit, and the
+    /// [`PathDirection`] edges are followed in. With waypoints, each leg
+    /// (`from -> via[0]`, …, `via[n-1] -> to`) is searched as a shortest path
+    /// of its own and the legs are joined end to end, so the hop limit
+    /// covers their total and a node may appear in two legs. The order of the
+    /// waypoints is the caller's: the server does not look for a better one.
+    ///
+    /// # What the server guarantees
+    ///
+    /// - **Fewest hops**, not cheapest: edges carry no weight in the search.
+    /// - **Determinism.** Among equally short legs, the server returns the
+    ///   one whose sequence of node ids is smallest in lexicographic (UTF-8
+    ///   byte) order; between two edges joining the same pair of nodes, the
+    ///   smaller label; under [`PathDirection::Any`], an edge walked the way
+    ///   it points before one walked backwards. The same graph and the same
+    ///   request give the same path.
+    /// - **One snapshot.** The whole search reads a single state of the
+    ///   graph, so a path never mixes an edge already deleted with one added
+    ///   since. Nothing is cached: every call reads storage.
+    /// - **No pagination.** The hop limit bounds the path, so it comes back
+    ///   whole.
+    ///
+    /// # Errors
+    ///
+    /// - `NOT_FOUND` when `from`, `to` or a waypoint is not a node of
+    ///   `graph` for `tenant_id`. The message names the field (`from`, `to`,
+    ///   `via[1]`), not the id. This is what tells a mistyped id apart from
+    ///   two nodes with no path between them, which is `Ok(None)`.
+    /// - `INVALID_ARGUMENT` for a `max_hops` above the server's ceiling
+    ///   (`limits.max_path_hops`, 10 by default, which the message names),
+    ///   more waypoints than that ceiling, or an id the server's identifier
+    ///   rules refuse. A zero `max_hops` never leaves the client: it is a
+    ///   [`RociaDbError::Validation`].
+    /// - `RESOURCE_EXHAUSTED`, reason `path_budget_exhausted`, when the
+    ///   search would read more adjacency entries than the server allows
+    ///   (`limits.max_path_visited`, 100 000 by default). Replaying the same
+    ///   request against the same graph fails the same way: narrow it with a
+    ///   label, a lower hop limit or fewer waypoints instead.
+    /// - `ABORTED` on a transient storage conflict, which can reach any read
+    ///   on the server's `tikv` backend; [`RociaDbClient::retry`] replays it.
+    /// - `UNIMPLEMENTED` from a server that does not have this RPC: any
+    ///   release before rocia-db 1.1.0-rc.1.
+    pub async fn shortest_path(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        from: &str,
+        to: &str,
+        options: ShortestPathOptions,
+    ) -> Result<Option<GraphPath>> {
+        debug!(
+            tenant_id = tenant_id,
+            graph = graph,
+            from = from,
+            to = to,
+            via_count = options.via.len(),
+            label = options.label.as_deref().unwrap_or(""),
+            max_hops = ?options.max_hops,
+            direction = ?options.direction,
+            "searching shortest graph path"
+        );
+        let request = build_shortest_path_request(tenant_id, graph, from, to, options)?;
+        let response = self
+            .unary("failed to find shortest path", request, |request| {
+                let mut upstream = self.upstream_graph.clone();
+                async move { upstream.shortest_path(request).await }
+            })
+            .await?;
+        Ok(path_from_response(response))
+    }
+
     /// Return one paginated page of graph names holding at least one node.
     pub async fn list_graphs(
         &self,
@@ -1048,11 +1312,14 @@ impl RociaDbClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        EdgeInput, NodeInput, build_add_edge_request, build_add_edge_requests,
-        build_put_node_requests, edge_from_response, group_preserving_order,
-        next_pagination_cursor,
+        EdgeInput, GraphPath, NodeInput, PathDirection, ShortestPathOptions,
+        build_add_edge_request, build_add_edge_requests, build_put_node_requests,
+        build_shortest_path_request, edge_from_response, group_preserving_order,
+        next_pagination_cursor, path_from_response,
     };
-    use crate::pb::upstream::v1::GetEdgeResponse;
+    use crate::pb::upstream::v1::{
+        GetEdgeResponse, PathDirection as WirePathDirection, ShortestPathResponse,
+    };
     use crate::{RociaDbError, non_empty, page_request};
     use serde_json::json;
     use std::collections::HashSet;
@@ -1185,6 +1452,125 @@ mod tests {
             serde_json::to_vec(&json!({"since": 2024}))
                 .expect("encoding a plain JSON object should not fail")
         );
+    }
+
+    #[test]
+    fn build_shortest_path_request_maps_every_field_in_place() {
+        let options = ShortestPathOptions::new()
+            .with_via(["user:2", "user:3"])
+            .with_label("follows")
+            .with_max_hops(7)
+            .with_direction(PathDirection::Any);
+
+        let request =
+            build_shortest_path_request("tenant-a", "social", "user:1", "user:9", options)
+                .expect("building the request should not fail");
+
+        // `from`, `to`, each waypoint and the label are all strings: a swap
+        // among them would compile, so each one is asserted by value.
+        assert_eq!(request.tenant_id, "tenant-a");
+        assert_eq!(request.graph, "social");
+        assert_eq!(request.from, "user:1");
+        assert_eq!(request.to, "user:9");
+        assert_eq!(request.via, vec!["user:2", "user:3"]);
+        assert_eq!(request.label, "follows");
+        assert_eq!(request.max_hops, Some(7));
+        assert_eq!(request.direction, WirePathDirection::Any as i32);
+    }
+
+    #[test]
+    fn build_shortest_path_request_defaults_leave_the_choices_to_the_server() {
+        let request = build_shortest_path_request(
+            "tenant-a",
+            "social",
+            "user:1",
+            "user:2",
+            ShortestPathOptions::new(),
+        )
+        .expect("building the request should not fail");
+
+        assert!(request.via.is_empty());
+        // An empty label is "every label" on the wire.
+        assert_eq!(request.label, "");
+        // Absent, not 5: the server then applies 5 or its own lower ceiling,
+        // where an explicit 5 above that ceiling would be refused.
+        assert_eq!(request.max_hops, None);
+        // Explicitly OUT, never UNSPECIFIED.
+        assert_eq!(request.direction, WirePathDirection::Out as i32);
+        assert_ne!(request.direction, WirePathDirection::Unspecified as i32);
+    }
+
+    #[test]
+    fn every_path_direction_maps_to_its_own_wire_value() {
+        for (direction, wire) in [
+            (PathDirection::Out, WirePathDirection::Out),
+            (PathDirection::In, WirePathDirection::In),
+            (PathDirection::Any, WirePathDirection::Any),
+        ] {
+            let request = build_shortest_path_request(
+                "tenant-a",
+                "social",
+                "user:1",
+                "user:2",
+                ShortestPathOptions::new().with_direction(direction),
+            )
+            .expect("building the request should not fail");
+            assert_eq!(request.direction, wire as i32, "{direction:?}");
+        }
+        assert_eq!(PathDirection::default(), PathDirection::Out);
+    }
+
+    #[test]
+    fn a_zero_max_hops_is_rejected_before_any_request_is_built() {
+        let error = build_shortest_path_request(
+            "tenant-a",
+            "social",
+            "user:1",
+            "user:2",
+            ShortestPathOptions::new().with_max_hops(0),
+        )
+        .expect_err("max_hops 0 should be rejected");
+        assert!(matches!(error, RociaDbError::Validation(_)));
+        assert!(error.to_string().contains("max_hops"));
+    }
+
+    #[test]
+    fn with_via_replaces_the_waypoints_set_before() {
+        let options = ShortestPathOptions::new()
+            .with_via(["a", "b"])
+            .with_via(vec!["c".to_string()]);
+        assert_eq!(options.via, vec!["c"]);
+    }
+
+    #[test]
+    fn an_empty_response_is_no_path() {
+        assert_eq!(path_from_response(ShortestPathResponse::default()), None);
+    }
+
+    #[test]
+    fn a_zero_hop_response_is_a_path_of_one_node() {
+        let path = path_from_response(ShortestPathResponse {
+            node_ids: vec!["user:1".to_string()],
+            edge_ids: Vec::new(),
+        });
+        assert_eq!(
+            path,
+            Some(GraphPath {
+                node_ids: vec!["user:1".to_string()],
+                edge_ids: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_path_response_keeps_the_server_order() {
+        let path = path_from_response(ShortestPathResponse {
+            node_ids: vec!["c".to_string(), "a".to_string(), "b".to_string()],
+            edge_ids: vec!["e2".to_string(), "e1".to_string()],
+        })
+        .expect("a non-empty response is a path");
+        assert_eq!(path.node_ids, vec!["c", "a", "b"]);
+        assert_eq!(path.edge_ids, vec!["e2", "e1"]);
     }
 
     #[test]

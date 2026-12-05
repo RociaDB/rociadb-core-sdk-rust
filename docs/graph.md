@@ -269,6 +269,94 @@ which catches a multi-step cycle and not just an immediate repeat.
 Either shape fails the whole page with `NOT_FOUND` if a neighbor's node is
 deleted between the two calls, since the page is decoded as a unit.
 
+## Shortest path
+
+`shortest_path` asks the server for a path with the fewest hops between two
+nodes, in one call, instead of walking `neighbors_out` one node at a time. It
+returns `Option<GraphPath>`: `None` when no path exists within the hop limit,
+which is an answer and not an error.
+
+```rust,no_run
+use rociadb_sdk::{PathDirection, RociaDbBuilder, ShortestPathOptions};
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+// The fewest hops from one node to another, edges followed the way they point.
+match client
+    .shortest_path("tenant-1", "social", "user:alice", "user:dave", ShortestPathOptions::new())
+    .await?
+{
+    Some(path) => println!("{} hops: {:?}", path.edge_ids.len(), path.node_ids),
+    None => println!("no path within 5 hops"),
+}
+
+// Through two waypoints in this order, over `knows` edges only, either way
+// round, in at most 8 hops in all.
+let options = ShortestPathOptions::new()
+    .with_via(["user:bob", "user:carol"])
+    .with_label("knows")
+    .with_direction(PathDirection::Any)
+    .with_max_hops(8);
+if let Some(path) = client
+    .shortest_path("tenant-1", "social", "user:alice", "user:dave", options)
+    .await?
+{
+    for (step, edge_id) in path.edge_ids.iter().enumerate() {
+        println!("{} -[{edge_id}]- {}", path.node_ids[step], path.node_ids[step + 1]);
+    }
+}
+# Ok(())
+# }
+```
+
+A `GraphPath` holds `node_ids`, from `from` to `to`, and `edge_ids`, one per
+hop, so `node_ids` is one longer: `edge_ids[i]` joins `node_ids[i]` and
+`node_ids[i + 1]`. `from == to` with no waypoint is a path of zero hops — one
+node, no edge — and still `Some`. An edge id says which edge was taken, not
+which way it was walked; `get_edge` gives its endpoints when that matters.
+
+`ShortestPathOptions` carries everything optional:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `with_via(..)` | no waypoint | Nodes the path must go through, **in that order**: `from -> via[0] -> … -> to`, each leg as short as it can be. The server does not reorder them. A later leg can go back through a node an earlier one visited, so a node can appear twice. |
+| `with_label(..)` | every label | Only edges with this label, on every hop. An empty or whitespace-only label is no filter at all, the same as leaving it unset. |
+| `with_max_hops(..)` | the server's: 5, or its ceiling if lower | The longest path accepted, over all legs together. `0` is a `RociaDbError::Validation` before any call; above the server's ceiling (`limits.max_path_hops`, 10 by default) it is `INVALID_ARGUMENT`. |
+| `with_direction(..)` | `PathDirection::Out` | `Out` follows each edge from its `from` to its `to`, `In` from its `to` to its `from`, `Any` either way, hop by hop. |
+
+What the server promises about the result:
+
+- **Fewest hops**, not cheapest: edges carry no weight in the search.
+- **Determinism.** Among equally short paths, each leg is the one whose
+  sequence of node ids is smallest in lexicographic (UTF-8 byte) order; then,
+  between two edges joining the same nodes, the smaller label; under `Any`, an
+  edge walked the way it points before one walked backwards. The same graph
+  and request always give the same path.
+- **One snapshot.** The whole search reads a single state of the graph, so a
+  path never mixes an edge already deleted with one added since. Nothing is
+  cached.
+
+And what it refuses:
+
+- **`NOT_FOUND`** when `from`, `to` or a waypoint is not a node of the graph
+  for that tenant. The message names the field (`from`, `to`, `via[1]`), not
+  the id. A missing node is an error, while two nodes with no path between
+  them are `Ok(None)`, so a typo never passes for an unreachable node.
+- **`INVALID_ARGUMENT`** for a `max_hops` above the ceiling, or more waypoints
+  than the ceiling.
+- **`RESOURCE_EXHAUSTED`**, with reason `path_budget_exhausted`, when the search
+  would read more adjacency entries than the server allows
+  (`limits.max_path_visited`, 100 000 by default) — on a dense graph, typically.
+  The same request on the same graph fails the same way every time: narrow it
+  with a label, a lower hop limit or fewer waypoints rather than retrying it.
+- **`UNIMPLEMENTED`** from a server that does not have the RPC: any release
+  before rocia-db 1.1.0-rc.1.
+
+Like every read on the server's `tikv` backend, it can also return `ABORTED`,
+which `RociaDbClient::retry` replays (see
+[errors and retries](errors-and-retries.md)).
+
 ## Listing graphs and nodes
 
 ```rust,no_run

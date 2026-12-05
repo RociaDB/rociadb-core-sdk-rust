@@ -243,8 +243,10 @@ version written in `proto/CONTRACT`. `scripts/check-proto.sh` (the
 
 To adopt a new server contract: write the new version in `proto/CONTRACT`, copy
 the matching published file over `upstream.proto` without changing a byte, run
-the check, and wrap whatever the contract added. A change the contract needs
-belongs in the server repository first, then in `rociadb-sdks`, never here.
+the check, and wrap whatever the contract added. A release candidate
+(`1.1.0-rc.1`, published as `proto/v1.1.0-rc.1/rocia.proto`) is adopted the same
+way. A change the contract needs belongs in the server repository first, then
+in `rociadb-sdks`, never here.
 
 This crate does not document other SDKs, and nothing here compares itself to
 them. Which SDK supports what, at which version, lives in `rociadb-sdks`; update

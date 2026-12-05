@@ -190,6 +190,35 @@ message ListNodesResponse {
   PageResponse page = 2;
 }
 
+message ShortestPathRequest {
+  string tenant_id = 1;
+  string graph = 2;
+  string from = 3;
+  string to = 4;
+  repeated string via = 5;        // dans l'ordre ; vide = chemin direct
+  string label = 6;               // vide = tous les labels
+  optional uint32 max_hops = 7;   // absent = 5
+  PathDirection direction = 8;    // UNSPECIFIED = OUT
+}
+
+// Le sens dans lequel ShortestPath suit les arêtes, pour toute la requête.
+enum PathDirection {
+  PATH_DIRECTION_UNSPECIFIED = 0; // traité comme OUT
+  PATH_DIRECTION_OUT = 1;         // from → to de chaque arête (gao)
+  PATH_DIRECTION_IN = 2;          // to → from de chaque arête (gai)
+  PATH_DIRECTION_ANY = 3;         // l'un ou l'autre, saut par saut
+}
+
+// Chemin vide (`node_ids` vide) : aucun chemin dans la limite de sauts.
+// Sinon node_ids.len() == edge_ids.len() + 1, node_ids[0] == from,
+// node_ids[last] == to, et edge_ids[i] relie node_ids[i] à node_ids[i+1]
+// (dans le sens de l'arête pour OUT, à rebours pour IN, l'un ou l'autre pour
+// ANY : GetEdge en donne les extrémités).
+message ShortestPathResponse {
+  repeated string node_ids = 1;
+  repeated string edge_ids = 2;
+}
+
 message ListTenantsRequest {
   PageRequest page = 1;
 }
@@ -382,6 +411,7 @@ service GraphService {
   rpc NeighborsIn(NeighborsInRequest) returns (NeighborsInResponse);
   rpc ListGraphs(ListGraphsRequest) returns (ListGraphsResponse);
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc ShortestPath(ShortestPathRequest) returns (ShortestPathResponse);
 }
 
 service FileService {
