@@ -173,7 +173,7 @@ chainable `with_*` setters, and exposes its fields for reading:
 - `NodeInput` and `EdgeInput` carry one node or edge to write, by name
   rather than as a run of same-typed positional arguments.
 - `ShortestPathOptions` for `shortest_path`: waypoints, a label, a hop limit
-  and a `PathDirection`.
+  and a `PathDirection` — or `PathStep`s, one label and direction per hop.
 
 Reads that decode a payload are generic over the target type:
 `get_document::<Product>(..)`, `get_node::<Value>(..)`,

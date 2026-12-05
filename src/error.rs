@@ -50,7 +50,9 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// (DNS, a refused connection, a TLS handshake);
 /// [`RociaDbError::Validation`] is a client-side *data* rule checked on a
 /// per-call argument (a zero page limit, a zero
-/// [`max_hops`](crate::ShortestPathOptions::max_hops), a file over
+/// [`max_hops`](crate::ShortestPathOptions::max_hops), path
+/// [`steps`](crate::ShortestPathOptions::steps) alongside a label or
+/// waypoints, a file over
 /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), a chunk stream
 /// whose length disagrees with the declared size — the one `Validation` case
 /// raised *after* bytes have gone out, since the mismatch can only be seen by
@@ -77,6 +79,9 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// [`download_file_verified_to`](crate::RociaDbClient::download_file_verified_to),
 /// the only calls in this SDK that check what they downloaded against what
 /// [`stat_file`](crate::RociaDbClient::stat_file) says.
+/// [`RociaDbError::PathLengthMismatch`] is the same kind of error for a graph
+/// path: a [`shortest_path`](crate::RociaDbClient::shortest_path) by steps
+/// that came back with a path of another length.
 ///
 /// New variants may be added in a minor release: match on this enum with a
 /// wildcard arm to stay forward-compatible.
@@ -261,13 +266,15 @@ pub enum RociaDbError {
 
     /// A client-side rule about the *data* of one call was violated: a zero
     /// page limit, a zero
-    /// [`max_hops`](crate::ShortestPathOptions::max_hops), a file over the
+    /// [`max_hops`](crate::ShortestPathOptions::max_hops), path
+    /// [`steps`](crate::ShortestPathOptions::steps) alongside a non-blank
+    /// label, a waypoint or a smaller `max_hops`, a file over the
     /// client's [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a
     /// chunk stream whose total byte count does not match the declared
     /// `size_bytes`.
     ///
-    /// **The first three are raised before any network call; the chunk-stream
-    /// mismatch is not.** A stream's total is only knowable by consuming it,
+    /// **All but the last are raised before any network call; the
+    /// chunk-stream mismatch is not.** A stream's total is only knowable by consuming it,
     /// so that variant can arrive after some — or all — of the file has
     /// already been sent, and the server may well have committed it. Do not
     /// read a `Validation` error as "nothing was written": for
@@ -337,6 +344,32 @@ pub enum RociaDbError {
         expected: u64,
         /// Number of bytes actually received.
         actual: u64,
+    },
+
+    /// A [`shortest_path`](crate::RociaDbClient::shortest_path) by
+    /// [`steps`](crate::ShortestPathOptions::steps) came back with a path of
+    /// another length than the number of steps.
+    ///
+    /// Produced by that call and by nothing else. A server that applies the
+    /// steps returns a path of exactly one hop per step, or none. A path of
+    /// another length comes from a server that does not know the field —
+    /// rocia-db before 1.1.0-rc.2 drops it unread, without an error, and
+    /// answers the plain shortest path over every label — so the SDK returns
+    /// this instead of a path the caller would take for one of the shape it
+    /// asked for. Retrying changes nothing; a server that applies steps does.
+    ///
+    /// It is a backstop, not a version check: such a server's path is caught
+    /// only when its length differs. One of the right length over other
+    /// labels looks exactly like an answer.
+    #[error(
+        "shortest_path asked for a path of {expected} steps but the server returned one of \
+         {actual} hops: the server does not apply steps (rocia-db 1.1.0-rc.2 or later does)"
+    )]
+    PathLengthMismatch {
+        /// Number of steps the request carried: the hops a path must have.
+        expected: usize,
+        /// Number of hops of the path the server returned.
+        actual: usize,
     },
 }
 

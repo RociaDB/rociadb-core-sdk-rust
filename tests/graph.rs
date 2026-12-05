@@ -3,14 +3,14 @@
 //! idempotent edge deletes, neighbor pagination in both directions, the two
 //! batch helpers, both shapes of neighbor-node read — the paged
 //! `neighbor_nodes_*` and the unbounded `get_*_neighbor_nodes` — and
-//! `shortest_path`, through the same scenarios the server's own
+//! `shortest_path`, by steps too, through the same scenarios the server's own
 //! `features/graph/shortest_path.feature` plays.
 
 mod support;
 
 use rociadb_sdk::{
-    EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, RetryPolicy, RociaDbClient,
-    RociaDbError, ShortestPathOptions, WriteOptions,
+    EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, PathStep, RetryPolicy,
+    RociaDbClient, RociaDbError, ShortestPathOptions, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1292,4 +1292,336 @@ async fn shortest_path_aborted_is_replayed_by_retry() {
         .expect("a path must be found");
     assert_eq!(found.node_ids, vec!["a", "b"]);
     assert_eq!(server.call_count("ShortestPath"), 2);
+}
+
+// ---------------------------------------------------------------------------
+// shortest_path by steps
+// ---------------------------------------------------------------------------
+
+/// A permission graph: `task` reaches `user` through its team
+/// (`team`, then `member`) and through its project (`project`, then
+/// `owner`), and `task -> proj1` sorts before `task -> team1`, so a search
+/// over every label takes the project.
+async fn seed_permission_graph(client: &RociaDbClient) {
+    seed_graph(
+        client,
+        &["task", "team1", "proj1", "user"],
+        &[
+            ("e1", "task", "team1", "team"),
+            ("e2", "team1", "user", "member"),
+            ("e3", "task", "proj1", "project"),
+            ("e4", "proj1", "user", "owner"),
+        ],
+    )
+    .await;
+}
+
+/// What `shortest_path` answers from `from` to `to` by `steps`.
+async fn path_by_steps<S: Into<PathStep>>(
+    client: &RociaDbClient,
+    from: &str,
+    to: &str,
+    steps: impl IntoIterator<Item = S>,
+) -> rociadb_sdk::Result<Option<GraphPath>> {
+    client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            from,
+            to,
+            ShortestPathOptions::new().with_steps(steps),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn shortest_path_by_steps_follows_one_label_per_hop() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_permission_graph(&client).await;
+    server.clear_calls();
+
+    // What a single label cannot do: every label finds the project, and
+    // `team` on every hop finds nothing.
+    let found = path(&client, "task", "user", ShortestPathOptions::new()).await;
+    assert_eq!(found.node_ids, vec!["task", "proj1", "user"]);
+    let none = client
+        .shortest_path(
+            TENANT,
+            GRAPH,
+            "task",
+            "user",
+            ShortestPathOptions::new().with_label("team"),
+        )
+        .await
+        .expect("the search must succeed");
+    assert_eq!(none, None);
+
+    let found = path_by_steps(&client, "task", "user", ["team", "member"])
+        .await
+        .expect("the search must succeed")
+        .expect("the team path matches the steps");
+    assert_eq!(found.node_ids, vec!["task", "team1", "user"]);
+    assert_eq!(found.edge_ids, vec!["e1", "e2"]);
+
+    let none = path_by_steps(&client, "task", "user", ["team", "owner"])
+        .await
+        .expect("no path of that shape is an answer, not an error");
+    assert_eq!(none, None);
+
+    // The steps went out in order, each with its label and an explicit
+    // direction: the search's, OUT.
+    let calls = server.calls_for("ShortestPath");
+    assert_eq!(
+        calls[2].field("steps"),
+        &json!([
+            {"label": "team", "direction": 1},
+            {"label": "member", "direction": 1},
+        ])
+    );
+    assert_eq!(calls[2].str_field("label"), "");
+    assert_eq!(calls[2].field("max_hops"), &Value::Null);
+    assert_eq!(calls[0].field("steps"), &json!([]));
+}
+
+#[tokio::test]
+async fn shortest_path_each_step_follows_edges_in_its_own_direction() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // `has` points from the user to the team: the second hop walks it
+    // backwards.
+    seed_graph(
+        &client,
+        &["task", "team1", "user"],
+        &[
+            ("e1", "task", "team1", "team"),
+            ("e2", "user", "team1", "has"),
+        ],
+    )
+    .await;
+
+    let none = path_by_steps(&client, "task", "user", ["team", "has"])
+        .await
+        .expect("the search must succeed");
+    assert_eq!(none, None, "`has` does not point from the team to the user");
+
+    let found = path_by_steps(
+        &client,
+        "task",
+        "user",
+        [
+            PathStep::from("team"),
+            PathStep::from("has").with_direction(PathDirection::In),
+        ],
+    )
+    .await
+    .expect("the search must succeed")
+    .expect("the second hop walks `has` backwards");
+    assert_eq!(found.node_ids, vec!["task", "team1", "user"]);
+    assert_eq!(found.edge_ids, vec!["e1", "e2"]);
+
+    // A step without a label accepts any edge, and one without a direction
+    // takes the search's: here IN, so `team` must be walked backwards too,
+    // from `team1` to `task`.
+    let found = path(
+        &client,
+        "team1",
+        "task",
+        ShortestPathOptions::new()
+            .with_direction(PathDirection::In)
+            .with_steps([PathStep::new()]),
+    )
+    .await;
+    assert_eq!(found.edge_ids, vec!["e1"]);
+    let found = path(
+        &client,
+        "task",
+        "user",
+        ShortestPathOptions::new().with_steps([
+            PathStep::new(),
+            PathStep::new().with_direction(PathDirection::Any),
+        ]),
+    )
+    .await;
+    assert_eq!(found.edge_ids, vec!["e1", "e2"]);
+}
+
+#[tokio::test]
+async fn shortest_path_steps_fix_the_length_beyond_the_default_hop_limit() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // Six hops n0 -> n6, plus the shortcut n0 -> n6.
+    seed_graph(
+        &client,
+        &["n0", "n1", "n2", "n3", "n4", "n5", "n6"],
+        &[
+            ("e1", "n0", "n1", "next"),
+            ("e2", "n1", "n2", "next"),
+            ("e3", "n2", "n3", "next"),
+            ("e4", "n3", "n4", "next"),
+            ("e5", "n4", "n5", "next"),
+            ("e6", "n5", "n6", "next"),
+            ("e7", "n0", "n6", "next"),
+        ],
+    )
+    .await;
+
+    // Six steps without `max_hops`: the limit is the number of steps, not 5,
+    // and the shortcut does not have the shape.
+    let found = path_by_steps(&client, "n0", "n6", ["next"; 6])
+        .await
+        .expect("the search must succeed")
+        .expect("six steps find the six hops");
+    assert_eq!(found.edge_ids, vec!["e1", "e2", "e3", "e4", "e5", "e6"]);
+    let found = path_by_steps(&client, "n0", "n6", ["next"])
+        .await
+        .expect("the search must succeed")
+        .expect("one step finds the shortcut");
+    assert_eq!(found.edge_ids, vec!["e7"]);
+    let none = path_by_steps(&client, "n0", "n6", ["next"; 2])
+        .await
+        .expect("the search must succeed");
+    assert_eq!(none, None, "no walk of exactly two hops");
+}
+
+#[tokio::test]
+async fn shortest_path_by_steps_from_a_node_to_itself_is_a_closed_walk() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(
+        &client,
+        &["a", "b"],
+        &[("e1", "a", "b", "knows"), ("e2", "b", "a", "knows")],
+    )
+    .await;
+
+    // Without steps, a -> a is the path of zero hops; with two, the walk
+    // a -> b -> a, never the zero-hop path.
+    let found = path_by_steps(&client, "a", "a", ["knows", "knows"])
+        .await
+        .expect("the search must succeed")
+        .expect("a -> b -> a matches");
+    assert_eq!(found.node_ids, vec!["a", "b", "a"]);
+    assert_eq!(found.edge_ids, vec!["e1", "e2"]);
+    // The same edge out and back, when the second step walks it backwards.
+    let found = path_by_steps(
+        &client,
+        "a",
+        "a",
+        [
+            PathStep::from("knows"),
+            PathStep::from("knows").with_direction(PathDirection::In),
+        ],
+    )
+    .await
+    .expect("the search must succeed")
+    .expect("a -> b, then e1 backwards");
+    assert_eq!(found.edge_ids, vec!["e1", "e1"]);
+}
+
+#[tokio::test]
+async fn shortest_path_steps_with_a_label_or_waypoints_are_rejected_before_any_call() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let steps = ShortestPathOptions::new().with_steps(["team", "member"]);
+
+    for options in [
+        steps.clone().with_label("team"),
+        steps.clone().with_via(["team1"]),
+        steps.clone().with_max_hops(1),
+    ] {
+        let error = client
+            .shortest_path(TENANT, GRAPH, "task", "user", options.clone())
+            .await
+            .expect_err("the server would refuse these whatever its configuration");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "{options:?}: {error:?}"
+        );
+    }
+    assert_eq!(
+        server.call_count("ShortestPath"),
+        0,
+        "nothing may reach the server"
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_more_steps_than_the_server_ceiling_is_invalid_argument() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_graph(&client, &["a", "b"], &[]).await;
+
+    // The ceiling is the server's and configurable, so the SDK sends them.
+    let error = path_by_steps(&client, "a", "b", ["next"; 11])
+        .await
+        .expect_err("eleven steps are over the default ceiling of ten");
+    assert!(error.is_invalid_argument());
+    assert!(
+        error
+            .to_string()
+            .contains("steps must hold at most 10 steps")
+    );
+    assert_eq!(server.call_count("ShortestPath"), 1);
+}
+
+#[tokio::test]
+async fn shortest_path_by_steps_on_a_server_that_ignores_them_is_caught_when_the_length_differs() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_permission_graph(&client).await;
+    // A direct edge, so the plain shortest path is one hop.
+    client
+        .add_edge(
+            TENANT,
+            GRAPH,
+            EdgeInput::new("e5", "task", "user", "assignee", json!({})),
+        )
+        .await
+        .expect("the edge must be written");
+    server.ignore_path_steps();
+
+    // The server answers the one-hop `assignee` path: the length gives it
+    // away, and the caller gets an error, not that path.
+    let error = path_by_steps(&client, "task", "user", ["team", "member"])
+        .await
+        .expect_err("a one-hop path for two steps must not pass");
+    assert!(
+        matches!(
+            error,
+            RociaDbError::PathLengthMismatch {
+                expected: 2,
+                actual: 1
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.code().is_none());
+    // The steps did reach the server; it dropped them.
+    assert_eq!(
+        server
+            .only_call("ShortestPath")
+            .field("steps")
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_by_steps_on_a_server_that_ignores_them_passes_at_the_same_length() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_permission_graph(&client).await;
+    server.ignore_path_steps();
+
+    // The limit of the backstop, pinned so the docs stay honest: the plain
+    // shortest path is two hops over `project` and `owner`, the length of the
+    // steps, so nothing tells it from an answer. Only the server's version
+    // does.
+    let found = path_by_steps(&client, "task", "user", ["team", "member"])
+        .await
+        .expect("a path of the right length cannot be told apart")
+        .expect("the server answered a path");
+    assert_eq!(found.edge_ids, vec!["e3", "e4"]);
 }
