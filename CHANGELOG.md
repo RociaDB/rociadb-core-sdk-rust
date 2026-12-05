@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RociaDbError::Validation`, raised before any call. A missing `from`, `to` or
   waypoint is `NOT_FOUND`; a search that outgrows the server's budget is
   `RESOURCE_EXHAUSTED` with reason `path_budget_exhausted`. A server older than
-  rocia-db 1.1.0 does not have the RPC and answers `UNIMPLEMENTED`. See the
+  rocia-db 1.1.0-rc.1 does not have the RPC and answers `UNIMPLEMENTED`. See the
   *Shortest path* section of `docs/graph.md`.
 
 ### Changed

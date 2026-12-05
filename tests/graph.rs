@@ -872,24 +872,27 @@ async fn shortest_path_breaks_ties_on_the_smallest_sequence_of_nodes() {
 async fn shortest_path_between_parallel_edges_takes_the_smaller_label_then_the_forward_one() {
     let server = FakeServer::start().await;
     let client = server.client().await;
-    // Two edges a -> b, and one b -> a carrying the smaller label of the two.
+    // Two edges a -> b, the smaller label on the larger edge id so that the
+    // label rule and the id order give different answers, and one b -> a
+    // carrying that same smaller label.
     seed_graph(
         &client,
         &["a", "b"],
         &[
-            ("e1", "a", "b", "knows"),
-            ("e2", "a", "b", "likes"),
+            ("e1", "a", "b", "likes"),
+            ("e2", "a", "b", "knows"),
             ("e3", "b", "a", "knows"),
         ],
     )
     .await;
 
-    // Same nodes: the smaller label wins, so e1 rather than e2.
+    // Same nodes: the smaller label wins, so e2 rather than e1.
     let out = path(&client, "a", "b", ShortestPathOptions::new()).await;
-    assert_eq!(out.edge_ids, vec!["e1"]);
+    assert_eq!(out.edge_ids, vec!["e2"]);
 
     // Same nodes and label under ANY: the edge walked the way it points
-    // (e1, a -> b) before the one walked backwards (e3, b -> a).
+    // (e2, a -> b) before the one walked backwards (e3, b -> a), and both
+    // before e1, whose label is larger.
     let any = path(
         &client,
         "a",
@@ -897,9 +900,9 @@ async fn shortest_path_between_parallel_edges_takes_the_smaller_label_then_the_f
         ShortestPathOptions::new().with_direction(PathDirection::Any),
     )
     .await;
-    assert_eq!(any.edge_ids, vec!["e1"]);
+    assert_eq!(any.edge_ids, vec!["e2"]);
 
-    // From b to a, e3 is the one walked the way it points, ahead of e1
+    // From b to a, e3 is the one walked the way it points, ahead of e2
     // walked backwards under the same label.
     let back = path(
         &client,
@@ -1091,7 +1094,7 @@ async fn shortest_path_between_unconnected_nodes_is_none_not_an_error() {
 }
 
 #[tokio::test]
-async fn shortest_path_longer_than_max_hops_is_not_found() {
+async fn shortest_path_longer_than_max_hops_is_none() {
     let server = FakeServer::start().await;
     let client = server.client().await;
     seed_graph(

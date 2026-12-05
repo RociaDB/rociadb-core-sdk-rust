@@ -18,7 +18,7 @@ not protect it.
   works normally, which is enough to build a full read-only exploration
   console.
 - **admin** — the scope used to create and rotate `rocia-idp` service
-  accounts through its own account-management API — is refused on **all 23
+  accounts through its own account-management API — is refused on **all 24
   RPCs**, reads included. It has no business talking to the data plane.
 
 So if a *read* unexpectedly returns `PERMISSION_DENIED`, this is almost

@@ -321,7 +321,7 @@ which way it was walked; `get_edge` gives its endpoints when that matters.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `with_via(..)` | no waypoint | Nodes the path must go through, **in that order**: `from -> via[0] -> … -> to`, each leg as short as it can be. The server does not reorder them. A later leg can go back through a node an earlier one visited, so a node can appear twice. |
-| `with_label(..)` | every label | Only edges with this label, on every hop. |
+| `with_label(..)` | every label | Only edges with this label, on every hop. An empty or whitespace-only label is no filter at all, the same as leaving it unset. |
 | `with_max_hops(..)` | the server's: 5, or its ceiling if lower | The longest path accepted, over all legs together. `0` is a `RociaDbError::Validation` before any call; above the server's ceiling (`limits.max_path_hops`, 10 by default) it is `INVALID_ARGUMENT`. |
 | `with_direction(..)` | `PathDirection::Out` | `Out` follows each edge from its `from` to its `to`, `In` from its `to` to its `from`, `Any` either way, hop by hop. |
 
@@ -348,10 +348,10 @@ And what it refuses:
 - **`RESOURCE_EXHAUSTED`**, with reason `path_budget_exhausted`, when the search
   would read more adjacency entries than the server allows
   (`limits.max_path_visited`, 100 000 by default) — on a dense graph, typically.
-  The same request fails the same way every time: narrow it with a label, a
-  lower hop limit or fewer waypoints rather than retrying it.
-- **`UNIMPLEMENTED`** from a server older than rocia-db 1.1.0, which does not
-  have the RPC.
+  The same request on the same graph fails the same way every time: narrow it
+  with a label, a lower hop limit or fewer waypoints rather than retrying it.
+- **`UNIMPLEMENTED`** from a server that does not have the RPC: any release
+  before rocia-db 1.1.0-rc.1.
 
 Like every read on the server's `tikv` backend, it can also return `ABORTED`,
 which `RociaDbClient::retry` replays (see

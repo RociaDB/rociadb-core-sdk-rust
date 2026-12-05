@@ -174,7 +174,7 @@ let document = match outcome {
 | --------- | ---- | ------------------ |
 | `is_unauthenticated()` | `UNAUTHENTICATED` | on every call but `upload_file_chunked` / `upload_file_stream`, a *refreshed* credential was rejected too — see [authentication](authentication.md) |
 | `is_permission_denied()` | `PERMISSION_DENIED` | valid token, missing scope — a write with a read-only token, or any call at all, reads included, with a token from the server's `admin` account: final, a refresh will not help |
-| `is_not_found()` | `NOT_FOUND` | every single-item read can return it, and so can `add_edge` when an endpoint node is missing. Listings return an empty page instead, and the deletes are idempotent, so neither ever reports it |
+| `is_not_found()` | `NOT_FOUND` | every single-item read can return it, and so can `add_edge` when an endpoint node is missing, and `shortest_path` when `from`, `to` or a waypoint is not a node. Listings return an empty page instead, and the deletes are idempotent, so neither ever reports it |
 | `is_invalid_argument()` | `INVALID_ARGUMENT` | a rule only the server knows; retrying changes nothing |
 | `is_already_exists()` | `ALREADY_EXISTS` | in this SDK, only `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule |
 | `is_aborted()` | `ABORTED` | a transient storage conflict the caller is expected to replay — below |

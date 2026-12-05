@@ -528,7 +528,9 @@ impl RociaDbError {
     /// [`download_file`](crate::RociaDbClient::download_file) — and so can
     /// [`add_edge`](crate::RociaDbClient::add_edge) (and
     /// [`add_edges`](crate::RociaDbClient::add_edges)) when the edge's `from`
-    /// or `to` node does not already exist. It is an expected outcome to
+    /// or `to` node does not already exist, and
+    /// [`shortest_path`](crate::RociaDbClient::shortest_path) when `from`,
+    /// `to` or a waypoint is not a node of the graph. It is an expected outcome to
     /// branch on rather than an error to propagate blindly: "absent" is
     /// usually a value in the caller's domain (`Option::None`), not a
     /// failure. Unlike [`Self::is_aborted`], retrying the same call changes

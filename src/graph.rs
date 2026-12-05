@@ -215,12 +215,15 @@ pub struct ShortestPathOptions {
     /// Waypoints the path must go through, **in this order**: the path runs
     /// `from -> via[0] -> … -> via[n-1] -> to`, each leg as short as it can
     /// be. Empty for a direct path. Each waypoint must exist as a node, or
-    /// the call fails with `NOT_FOUND`. The server caps how many there may
-    /// be at its `limits.max_path_hops` (10 by default), since every
-    /// waypoint costs at least one hop.
+    /// the call fails with `NOT_FOUND`. The server accepts at most its
+    /// `limits.max_path_hops` waypoints (10 by default), and refuses more
+    /// with `INVALID_ARGUMENT`. A waypoint equal to the stop before it adds a
+    /// leg of zero hops.
     pub via: Vec<String>,
     /// Only follow edges with this label, on every hop. `None` follows
-    /// edges of every label.
+    /// edges of every label, and so does an empty or whitespace-only label:
+    /// the server reads a blank label as no filter, and no edge can carry
+    /// one, since `add_edge` refuses a blank label.
     pub label: Option<String>,
     /// Longest path to accept, in hops, counted over the whole path and
     /// every leg of it. `None` leaves it to the server: 5, or its
@@ -251,7 +254,8 @@ impl ShortestPathOptions {
         self
     }
 
-    /// Only follow edges with `label`; see [`ShortestPathOptions::label`].
+    /// Only follow edges with `label`; see [`ShortestPathOptions::label`],
+    /// including what a blank label does.
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
@@ -963,8 +967,8 @@ impl RociaDbClient {
     ///   label, a lower hop limit or fewer waypoints instead.
     /// - `ABORTED` on a transient storage conflict, which can reach any read
     ///   on the server's `tikv` backend; [`RociaDbClient::retry`] replays it.
-    /// - `UNIMPLEMENTED` from a server older than rocia-db 1.1.0, which does
-    ///   not have this RPC.
+    /// - `UNIMPLEMENTED` from a server that does not have this RPC: any
+    ///   release before rocia-db 1.1.0-rc.1.
     pub async fn shortest_path(
         &self,
         tenant_id: &str,

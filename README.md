@@ -14,10 +14,10 @@ It speaks the gRPC contract of **rocia-db 1.1.0-rc.1**, a release
 candidate: the `.proto` in [`proto/`](proto/) is a byte-for-byte copy of the
 contract published in [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)
 for that server release, and [`proto/CONTRACT`](proto/CONTRACT) names the
-version. A server older than 1.1.0 answers every call but `shortest_path`,
-which it does not have and refuses with `UNIMPLEMENTED`; one older than 1.0.0
-also leaves out what 1.0.0 added — document ids on listings, and
-caller-supplied file dates.
+version. A server older than 1.1.0-rc.1 answers every call but
+`shortest_path`, which it does not have and refuses with `UNIMPLEMENTED`; one
+older than 1.0.0 also leaves out what 1.0.0 added — document ids on listings,
+and caller-supplied file dates.
 
 ## Guides
 
