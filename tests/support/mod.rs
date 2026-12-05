@@ -26,7 +26,11 @@
 //! across all seven write RPCs, and `ShortestPath`: its waypoints, its three
 //! directions, its label filter, its hop limit (5 by default, at most 10, the
 //! real server's default ceiling), its tie-break among equally short paths,
-//! and the `NOT_FOUND` that names the missing field. Its search budget
+//! the `NOT_FOUND` that names the missing field, and its steps (rocia-db
+//! 1.1.0-rc.2): a walk of exactly one hop per step, each with its own label
+//! and direction, the same tie-break, and the rules that refuse steps
+//! alongside a label, waypoints, a smaller `max_hops` or past the ceiling,
+//! with the server's messages. Its search budget
 //! (`limits.max_path_visited`) is not modelled, so `RESOURCE_EXHAUSTED` only
 //! comes from [`FakeServer::fail_next`], without a `reason`. It is not a
 //! RocksDB or a TiKV: no transactions, no indexes, no garbage collection, and
@@ -104,6 +108,9 @@
 //! - [`FakeServer::corrupt_stored_bytes`], [`FakeServer::corrupt_stored_checksum`]
 //!   and [`FakeServer::drop_stored_byte`] move a stored file and its metadata
 //!   apart, which is what the verified downloads are checked against.
+//! - [`FakeServer::ignore_path_steps`] makes `ShortestPath` drop its `steps`
+//!   unread, as a server older than rocia-db 1.1.0-rc.2 does, for the tests of
+//!   what the client catches of such a server.
 //! - Every call is recorded with the `authorization` metadata it carried and
 //!   its full request as JSON ([`FakeServer::calls_for`]), so "the node
 //!   binding wrote this node id with that payload and reused the document's
@@ -371,6 +378,9 @@ struct State {
     /// the departure rather than for the norm so that the default — a server
     /// that does speak RFC 3339 — is the `bool`'s own `false`.
     non_rfc3339_timestamps: bool,
+    /// Set by [`FakeServer::ignore_path_steps`], after which `ShortestPath`
+    /// answers as a server that does not know `steps`: as if there were none.
+    ignore_path_steps: bool,
 }
 
 /// The four service implementations, sharing one store.
@@ -621,6 +631,19 @@ impl FakeServer {
     /// rejected opening call: the stream opened.
     pub fn fail_download_after_chunks(&self, chunks: usize, code: Code) {
         self.lock().download_chunk_failure = Some((chunks, code));
+    }
+
+    /// Make `ShortestPath` behave as a rocia-db server older than 1.1.0-rc.2,
+    /// which does not know `ShortestPathRequest.steps`: protobuf drops an
+    /// unknown field unread, without an error, so such a server answers the
+    /// plain shortest path — over every label, within the default 5 hops —
+    /// as if no step had been given.
+    ///
+    /// Lasts for the rest of the test, like
+    /// [`FakeServer::emit_non_rfc3339_timestamps`]. The call is still recorded
+    /// with its steps: they did reach the server, which is the point.
+    pub fn ignore_path_steps(&self) {
+        self.lock().ignore_path_steps = true;
     }
 
     /// Reject the next `Upload` with `code` without reading its request stream.
@@ -1511,6 +1534,11 @@ impl GraphService for FakeService {
             Ok(pb::PathDirection::Any) => HopRule::Any,
             Err(_) => return Err(invalid_argument("unknown path direction")),
         };
+        let steps = if self.lock().ignore_path_steps {
+            Vec::new()
+        } else {
+            path_steps(&request, direction)?
+        };
         let label = (!request.label.trim().is_empty()).then_some(request.label.as_str());
 
         let state = self.lock();
@@ -1533,6 +1561,16 @@ impl GraphService for FakeService {
             }
         }
 
+        if !steps.is_empty() {
+            let hops: Vec<_> = steps
+                .iter()
+                .map(|(label, rule)| hop_map(state.edges.get(&key), label.as_deref(), *rule))
+                .collect();
+            let response = walk_by_steps(&hops, &request.from, &request.to)
+                .map(|(node_ids, edge_ids)| pb::ShortestPathResponse { node_ids, edge_ids })
+                .unwrap_or_default();
+            return Ok(Response::new(response));
+        }
         let hops = hop_map(state.edges.get(&key), label, direction);
         let mut node_ids = vec![request.from.clone()];
         let mut edge_ids = Vec::new();
@@ -1557,6 +1595,63 @@ impl GraphService for FakeService {
 // ---------------------------------------------------------------------------
 // ShortestPath search
 // ---------------------------------------------------------------------------
+
+/// The steps of a `ShortestPath` request, as `(label, rule)` per hop, or none
+/// when it has none; `direction` is the request's own, already resolved.
+///
+/// The checks the real server makes on them, after the ones on `max_hops`,
+/// the waypoints and the request's direction, in its order and with its
+/// messages: no non-blank label, no waypoint, at most the ceiling, no
+/// explicit `max_hops` below their number, and each step's direction inside
+/// the enum. A blank step label is no filter; `UNSPECIFIED` is the request's
+/// direction.
+fn path_steps(
+    request: &pb::ShortestPathRequest,
+    direction: HopRule,
+) -> Result<Vec<(Option<String>, HopRule)>, Status> {
+    if request.steps.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !request.label.trim().is_empty() {
+        return Err(invalid_argument(
+            "label and steps cannot be combined: give each step its label",
+        ));
+    }
+    if !request.via.is_empty() {
+        return Err(invalid_argument("via and steps cannot be combined"));
+    }
+    let count = request.steps.len();
+    if count > PATH_HOPS_CEILING as usize {
+        return Err(invalid_argument(format!(
+            "steps must hold at most {PATH_HOPS_CEILING} steps"
+        )));
+    }
+    if request.max_hops.is_some_and(|hops| (hops as usize) < count) {
+        return Err(invalid_argument(format!(
+            "max_hops must be >= the number of steps ({count})"
+        )));
+    }
+    request
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let rule = match pb::PathDirection::try_from(step.direction) {
+                Ok(pb::PathDirection::Unspecified) => direction,
+                Ok(pb::PathDirection::Out) => HopRule::Out,
+                Ok(pb::PathDirection::In) => HopRule::In,
+                Ok(pb::PathDirection::Any) => HopRule::Any,
+                Err(_) => {
+                    return Err(invalid_argument(format!(
+                        "unknown path direction in steps[{index}].direction"
+                    )));
+                }
+            };
+            let label = (!step.label.trim().is_empty()).then(|| step.label.clone());
+            Ok((label, rule))
+        })
+        .collect()
+}
 
 /// Which way a `ShortestPath` hop may follow an edge.
 #[derive(Debug, Clone, Copy)]
@@ -1671,6 +1766,63 @@ fn shortest_leg(
         edge_ids.push(hop.edge_id.clone());
         current = hop.to.clone();
         left -= 1;
+    }
+    Some((node_ids, edge_ids))
+}
+
+/// A `ShortestPath` by steps: the walk from `start` to `end` whose hop `i` is
+/// one of `steps[i]`, as `(node_ids, edge_ids)`, or `None` when there is none.
+///
+/// Exact rather than fast, like [`shortest_leg`]: a pass backwards from `end`
+/// gives, rank by rank, the nodes from which the remaining steps still reach
+/// `end`, then the walk is rebuilt forwards from `start`, taking at each rank
+/// the hop into that set with the smallest next node, then the smallest
+/// label, then an edge walked the way it points. Every hop it may take still
+/// completes a walk, so choosing the smallest at each rank yields the
+/// lexicographically smallest node sequence — the real server's tie-break.
+/// The sets are per rank, not per node: a node, or an edge, may come back at
+/// another rank, and `start == end` asks for a closed walk.
+fn walk_by_steps<'a>(
+    steps: &'a [BTreeMap<String, Vec<Hop>>],
+    start: &str,
+    end: &'a str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut live: Vec<BTreeSet<&'a str>> = vec![BTreeSet::new(); steps.len() + 1];
+    live[steps.len()].insert(end);
+    for rank in (0..steps.len()).rev() {
+        let reachable: BTreeSet<&'a str> = steps[rank]
+            .iter()
+            .filter(|(_, hops)| {
+                hops.iter()
+                    .any(|hop| live[rank + 1].contains(hop.to.as_str()))
+            })
+            .map(|(from, _)| from.as_str())
+            .collect();
+        live[rank] = reachable;
+    }
+    if !live[0].contains(start) {
+        return None;
+    }
+    let mut node_ids = vec![start.to_string()];
+    let mut edge_ids = Vec::new();
+    let mut current = start.to_string();
+    for (rank, hops) in steps.iter().enumerate() {
+        let hop = hops
+            .get(&current)
+            .into_iter()
+            .flatten()
+            .filter(|hop| live[rank + 1].contains(hop.to.as_str()))
+            .min_by(|a, b| {
+                (a.to.as_str(), a.label.as_str(), !a.forward).cmp(&(
+                    b.to.as_str(),
+                    b.label.as_str(),
+                    !b.forward,
+                ))
+            })
+            .expect("a node that reaches `end` at rank r has a hop to one at rank r + 1");
+        node_ids.push(hop.to.clone());
+        edge_ids.push(hop.edge_id.clone());
+        current = hop.to.clone();
     }
     Some((node_ids, edge_ids))
 }

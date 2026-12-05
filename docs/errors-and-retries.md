@@ -22,6 +22,7 @@ to stay forward-compatible. Every variant implements `std::error::Error`, so
 | `Validation(String)` | a client-side rule about the *data* of one call was violated before any network call |
 | `ChecksumMismatch { expected, actual }` | a verified download's SHA-256 digest disagrees with the stored checksum |
 | `SizeMismatch { expected, actual }` | a verified download's byte count disagrees with the stored `size_bytes` |
+| `PathLengthMismatch { expected, actual }` | a `shortest_path` by steps came back with a path of another length than the number of steps: the server does not apply steps (rocia-db before 1.1.0-rc.2) |
 
 `Config`, `Connection` and `Auth` fold their optional underlying cause into
 `Display`, so a bare `.to_string()` already distinguishes a DNS failure from
@@ -50,7 +51,7 @@ one call.
 | a `ClientTlsConfig` the endpoint rejects | `Config` |
 | a zero `connect_timeout`, `request_timeout` or `max_file_bytes` | `Config` |
 | a failed dial, a DNS failure, a refused connection | `Connection` |
-| a file over `max_file_bytes`, a zero page limit, a zero `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
+| a file over `max_file_bytes`, a zero page limit, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
 
 ### `Io`
 
@@ -100,6 +101,17 @@ hex-encoded, so a caller can compare or store them without decoding;
 what a match does and does not prove — and, for the writer variant, for why a
 mismatch leaves bytes behind for you to discard.
 
+### `PathLengthMismatch`
+
+The same kind of error for a graph path: `shortest_path` by steps succeeded,
+and the path it returned has another length than the number of steps. A
+server that applies steps returns exactly one hop per step, or no path; one
+older than rocia-db 1.1.0-rc.2 drops the field without an error and answers
+the plain shortest path over every label. The SDK returns this instead of that
+path. Retrying changes nothing. It is a backstop, not a version check: a path
+of the right length over other labels cannot be told apart from an answer. See
+[Paths of a given shape](graph.md#paths-of-a-given-shape).
+
 ## Reading a status
 
 For `Status`, `code()` and `status()` return `Some`; for every other variant
@@ -128,7 +140,7 @@ only the `reason` says why — which decides what to do next. Branch on
 | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | the whole installation is being decommissioned | **no**, not here and not on another node of the same installation |
 | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | the write would take the installation past `limits.max_storage_bytes`; the message gives usage and quota in bytes | **not as is** — reads, deletes and writes that do not grow still pass, so free space first |
 | `RESOURCE_EXHAUSTED` | `disk_full` | a TiKV store is under its disk reserve and refuses every write, deletes included; reads pass | **not as is** — an operator has to add space |
-| `RESOURCE_EXHAUSTED` | `path_budget_exhausted` | a `shortest_path` search would read more adjacency entries than `limits.max_path_visited` (100 000 by default) | **not as is** — the same request on the same graph fails the same way; narrow it with a label, a lower `max_hops` or fewer waypoints |
+| `RESOURCE_EXHAUSTED` | `path_budget_exhausted` | a `shortest_path` search would read more adjacency entries than `limits.max_path_visited` (100 000 by default) | **not as is** — the same request on the same graph fails the same way; narrow it with a label, a lower `max_hops` or fewer waypoints — with steps, a label, or a direction other than `Any`, on each step that has none |
 | `UNAVAILABLE` | `write_timeout` | a TiKV write did not finish within `purge.write_timeout_ms` (10 s by default) | **yes**, spaced, with the **same `request_id`**: the write may have landed |
 | `UNAVAILABLE` | `storage_unavailable` | the storage cluster did not answer — PD unreachable or leaderless, a store unreachable — after up to about thirty seconds | **yes**, spaced, with the **same `request_id`**: the write may have landed |
 | `UNAVAILABLE` | `purge_marks_stale` | this node has not been able to re-read the purge marks for too long and serves nothing until it does | **yes**, spaced, here or on another node |

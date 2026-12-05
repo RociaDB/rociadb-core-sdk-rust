@@ -60,7 +60,8 @@
 //!   name rather than as a run of same-typed positional arguments.
 //! - [`ShortestPathOptions`] carries the optional parts of a
 //!   [`shortest_path`](RociaDbClient::shortest_path) search: waypoints, a
-//!   label, a hop limit and a [`PathDirection`].
+//!   label, a hop limit and a [`PathDirection`] — or a sequence of
+//!   [`PathStep`]s, one label and direction per hop.
 //! - Reads that decode a payload are generic over the target type:
 //!   `get_document::<Product>(..)`, `get_node::<Value>(..)`,
 //!   `get_edge::<Weight>(..)`.
@@ -300,7 +301,8 @@ pub use document::{
 pub use error::{Result, RociaDbError};
 pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
 pub use graph::{
-    Edge, EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, ShortestPathOptions,
+    Edge, EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, PathStep,
+    ShortestPathOptions,
 };
 /// Generated protobuf types that appear directly in a public method signature,
 /// re-exported here so callers can name them without depending on the crate's

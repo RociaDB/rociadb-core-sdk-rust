@@ -272,9 +272,10 @@ deleted between the two calls, since the page is decoded as a unit.
 ## Shortest path
 
 `shortest_path` asks the server for a path with the fewest hops between two
-nodes, in one call, instead of walking `neighbors_out` one node at a time. It
-returns `Option<GraphPath>`: `None` when no path exists within the hop limit,
-which is an answer and not an error.
+nodes, in one call, instead of walking `neighbors_out` one node at a time —
+or, with steps, a path of a given shape, one label per hop. It returns
+`Option<GraphPath>`: `None` when no path exists within the hop limit, which is
+an answer and not an error.
 
 ```rust,no_run
 use rociadb_sdk::{PathDirection, RociaDbBuilder, ShortestPathOptions};
@@ -312,8 +313,8 @@ if let Some(path) = client
 
 A `GraphPath` holds `node_ids`, from `from` to `to`, and `edge_ids`, one per
 hop, so `node_ids` is one longer: `edge_ids[i]` joins `node_ids[i]` and
-`node_ids[i + 1]`. `from == to` with no waypoint is a path of zero hops — one
-node, no edge — and still `Some`. An edge id says which edge was taken, not
+`node_ids[i + 1]`. `from == to` with no waypoint and no step is a path of zero
+hops — one node, no edge — and still `Some`. An edge id says which edge was taken, not
 which way it was walked; `get_edge` gives its endpoints when that matters.
 
 `ShortestPathOptions` carries everything optional:
@@ -322,8 +323,9 @@ which way it was walked; `get_edge` gives its endpoints when that matters.
 | --- | --- | --- |
 | `with_via(..)` | no waypoint | Nodes the path must go through, **in that order**: `from -> via[0] -> … -> to`, each leg as short as it can be. The server does not reorder them. A later leg can go back through a node an earlier one visited, so a node can appear twice. |
 | `with_label(..)` | every label | Only edges with this label, on every hop. An empty or whitespace-only label is no filter at all, the same as leaving it unset. |
-| `with_max_hops(..)` | the server's: 5, or its ceiling if lower | The longest path accepted, over all legs together. `0` is a `RociaDbError::Validation` before any call; above the server's ceiling (`limits.max_path_hops`, 10 by default) it is `INVALID_ARGUMENT`. |
+| `with_max_hops(..)` | the server's: 5, or its ceiling if lower; with steps, their number | The longest path accepted, over all legs together. `0` is a `RociaDbError::Validation` before any call; above the server's ceiling (`limits.max_path_hops`, 10 by default) it is `INVALID_ARGUMENT`. |
 | `with_direction(..)` | `PathDirection::Out` | `Out` follows each edge from its `from` to its `to`, `In` from its `to` to its `from`, `Any` either way, hop by hop. |
+| `with_steps(..)` | no fixed shape | One `PathStep` per hop, in order: exactly that many hops, each with its own label and direction. Replaces `with_label` and `with_via`. See [Paths of a given shape](#paths-of-a-given-shape). |
 
 What the server promises about the result:
 
@@ -344,18 +346,93 @@ And what it refuses:
   the id. A missing node is an error, while two nodes with no path between
   them are `Ok(None)`, so a typo never passes for an unreachable node.
 - **`INVALID_ARGUMENT`** for a `max_hops` above the ceiling, or more waypoints
-  than the ceiling.
+  or more steps than the ceiling.
 - **`RESOURCE_EXHAUSTED`**, with reason `path_budget_exhausted`, when the search
   would read more adjacency entries than the server allows
   (`limits.max_path_visited`, 100 000 by default) — on a dense graph, typically.
   The same request on the same graph fails the same way every time: narrow it
-  with a label, a lower hop limit or fewer waypoints rather than retrying it.
+  with a label, a lower hop limit or fewer waypoints rather than retrying it —
+  with steps, a label, or a direction other than `Any`, on each step that has
+  none.
 - **`UNIMPLEMENTED`** from a server that does not have the RPC: any release
   before rocia-db 1.1.0-rc.1.
 
 Like every read on the server's `tikv` backend, it can also return `ABORTED`,
 which `RociaDbClient::retry` replays (see
 [errors and retries](errors-and-retries.md)).
+
+### Paths of a given shape
+
+A label on its own applies to every hop, so it cannot express a rule such as
+"the task's team, then that team's members": `task --team--> team
+--member--> user`. With `team` on every hop the second hop is never found,
+and with no label at all the shortest path may well be `task --project-->
+project --owner--> user`, which the rule does not allow. Steps fix the shape
+instead, one label and direction per hop:
+
+```rust,no_run
+use rociadb_sdk::{PathDirection, PathStep, RociaDbBuilder, ShortestPathOptions};
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+// Is `user:7` a member of a team the task is assigned to?
+let rule = ShortestPathOptions::new().with_steps(["team", "member"]);
+let allowed = client
+    .shortest_path("tenant-1", "acl", "task:42", "user:7", rule)
+    .await?
+    .is_some();
+
+// The same rule over a `has` edge that points from the user to the team:
+// the second hop walks it backwards.
+let rule = ShortestPathOptions::new().with_steps([
+    PathStep::from("team"),
+    PathStep::from("has").with_direction(PathDirection::In),
+]);
+let path = client
+    .shortest_path("tenant-1", "acl", "task:42", "user:7", rule)
+    .await?;
+println!("allowed: {allowed}, by has: {}", path.is_some());
+# Ok(())
+# }
+```
+
+With steps:
+
+- The path has **exactly** one hop per step, and hop `i` follows an edge
+  carrying `steps[i]`'s label, in its direction. A step built with
+  `PathStep::new()` accepts any label, like a blank one; a step without a
+  direction takes the search's `with_direction(..)`.
+- It is a walk: a node or an edge may come back at another hop, a self-loop
+  counts as one hop, and `from == to` asks for a closed walk of that many
+  hops, never the path of zero hops.
+- Without `with_max_hops(..)` the limit is the number of steps, not 5, so a
+  rule eight hops deep needs nothing else. An explicit `max_hops` below the
+  number of steps, a non-blank `with_label(..)`, or any waypoint is a
+  `RociaDbError::Validation` before any call. More steps than the server's
+  ceiling (10 by default) is `INVALID_ARGUMENT`.
+- Ties break as without steps. A step's label narrows each of the server's
+  reads as a label does, but the search tracks every node at every hop where
+  it can stand and runs to exactly that many hops: on a graph with cycles it
+  can read more entries than the same search with one label, and hit
+  `path_budget_exhausted` where that one would not.
+- The path carries no labels: a step with one already says it, and
+  `get_edge` gives it for a step that accepted any.
+
+Steps check one rule in one call. A rule of variable depth (`parent`,
+repeated) or a choice between rules ("team then member, or owner") is
+one call per rule shape.
+
+**Steps need rocia-db 1.1.0-rc.2 or later.** An older server does not know
+the field and drops it without an error: it answers the plain shortest path
+over every label, as if there were no steps. That is a wider answer, not a
+refusal, and a permission check must not take it for a match. When such a
+path has another length than the number of steps, which a server that
+applies them never returns, the SDK fails with
+`RociaDbError::PathLengthMismatch` instead of returning it. A path of the
+right length over other labels cannot be told apart that way, so treat that
+error as a backstop and run code that relies on steps against a server you
+know to be recent enough.
 
 ## Listing graphs and nodes
 

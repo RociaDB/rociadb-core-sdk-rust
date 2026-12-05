@@ -197,23 +197,40 @@ message ShortestPathRequest {
   string to = 4;
   repeated string via = 5;        // dans l'ordre ; vide = chemin direct
   string label = 6;               // vide = tous les labels
-  optional uint32 max_hops = 7;   // absent = 5
+  optional uint32 max_hops = 7;   // absent = min(5, plafond), ou le nombre d'étapes
   PathDirection direction = 8;    // UNSPECIFIED = OUT
+  repeated PathStep steps = 9;    // non vide : un saut par étape (PathStep)
 }
 
-// Le sens dans lequel ShortestPath suit les arêtes, pour toute la requête.
+// Le sens dans lequel ShortestPath suit les arêtes, pour toute la requête ou
+// pour une étape.
 enum PathDirection {
-  PATH_DIRECTION_UNSPECIFIED = 0; // traité comme OUT
+  PATH_DIRECTION_UNSPECIFIED = 0; // OUT pour la requête ; pour une étape, le sens de la requête
   PATH_DIRECTION_OUT = 1;         // from → to de chaque arête (gao)
   PATH_DIRECTION_IN = 2;          // to → from de chaque arête (gai)
   PATH_DIRECTION_ANY = 3;         // l'un ou l'autre, saut par saut
 }
 
+// Un saut imposé d'un chemin par étapes (ShortestPathRequest.steps). Avec des
+// étapes, le chemin a exactement autant de sauts, et le saut i emprunte une
+// arête du label steps[i].label dans le sens steps[i].direction. Le chemin est
+// une marche : un nœud ou une arête peut revenir à un autre rang (la même arête
+// à l'aller puis au retour si les sens diffèrent), une boucle a → a compte pour
+// un saut, et from == to cherche une marche fermée d'autant de sauts, jamais
+// le chemin de zéro saut. via et label ne se combinent pas avec steps
+// (INVALID_ARGUMENT). Le nombre d'étapes ne dépasse pas le plafond de
+// max_hops, et un max_hops donné doit valoir au moins ce nombre.
+message PathStep {
+  string label = 1;               // vide = tous les labels
+  PathDirection direction = 2;    // UNSPECIFIED = le sens de la requête
+}
+
 // Chemin vide (`node_ids` vide) : aucun chemin dans la limite de sauts.
 // Sinon node_ids.len() == edge_ids.len() + 1, node_ids[0] == from,
 // node_ids[last] == to, et edge_ids[i] relie node_ids[i] à node_ids[i+1]
-// (dans le sens de l'arête pour OUT, à rebours pour IN, l'un ou l'autre pour
-// ANY : GetEdge en donne les extrémités).
+// (dans le sens de l'arête pour un saut OUT, à rebours pour IN, l'un ou
+// l'autre pour ANY — le sens de la requête, ou celui de l'étape i avec steps :
+// GetEdge en donne les extrémités).
 message ShortestPathResponse {
   repeated string node_ids = 1;
   repeated string edge_ids = 2;

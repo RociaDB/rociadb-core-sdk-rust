@@ -25,16 +25,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RESOURCE_EXHAUSTED` with reason `path_budget_exhausted`. A server older than
   rocia-db 1.1.0-rc.1 does not have the RPC and answers `UNIMPLEMENTED`. See the
   *Shortest path* section of `docs/graph.md`.
+- **Paths of a given shape: `ShortestPathOptions::with_steps` and
+  `PathStep`.** A label on its own applies to every hop, so it cannot check a
+  rule such as `task --team--> team --member--> user`. `with_steps(["team",
+  "member"])` can: the path then has exactly one hop per step, and hop `i`
+  follows an edge with `steps[i]`'s label, in its direction. A label converts
+  into a `PathStep`; `PathStep::new()` accepts any label, and
+  `with_label` / `with_direction` set one per step, a step without a direction
+  taking the search's. Without `with_max_hops` the limit is the number of
+  steps, not 5. Steps alongside a non-blank label, a waypoint or a smaller
+  `max_hops` are a `RociaDbError::Validation` before any call; more steps than
+  the server's ceiling is `INVALID_ARGUMENT`. **Steps need rocia-db
+  1.1.0-rc.2 or later**: an older server drops them without an error and
+  answers the plain shortest path over every label. See *Paths of a given
+  shape* in `docs/graph.md`.
+- **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
+  search by steps comes back with a path of another length than the number of
+  steps, which only a server that dropped them returns. It is a backstop, not
+  a version check: an older server's path of the right length over other labels
+  cannot be told apart. A `match` on `RociaDbError` already needs a wildcard
+  arm, so nothing breaks.
 
 ### Changed
 
-- **The crate speaks the rocia-db 1.1.0-rc.1 contract**, a server release
+- **The crate speaks the rocia-db 1.1.0-rc.2 contract**, a server release
   candidate: `proto/upstream/v1/upstream.proto` is byte for byte the published
-  `proto/v1.1.0-rc.1/rocia.proto`, which adds the `ShortestPath` RPC and the
-  `PathDirection` enum to rocia-db 1.0.0 and changes nothing else.
-  `proto/CONTRACT` reads `1.1.0-rc.1`, and `scripts/check-proto.sh` accepts a
-  pre-release version there. Every existing call behaves as before, against any
-  server.
+  `proto/v1.1.0-rc.2/rocia.proto`, which adds the `ShortestPath` RPC, the
+  `PathDirection` enum and the `PathStep` message (`ShortestPathRequest.steps`)
+  to rocia-db 1.0.0 and changes nothing else. `proto/CONTRACT` reads
+  `1.1.0-rc.2`, and `scripts/check-proto.sh` accepts a pre-release version
+  there. Every existing call behaves as before, against any server.
 - **The `.proto` now comes from
   [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)**, the public home of
   the server's gRPC contract (the server repository is private), instead of this
