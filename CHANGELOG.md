@@ -71,8 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `version_mismatch`, which the new `RociaDbError::is_version_mismatch()`
   tests; `with_if_absent()` creates and never replaces, and otherwise fails with
   `ALREADY_EXISTS`. A refused write writes nothing, and the server does not keep
-  its `request_id`, while a replay of a write that landed is absorbed before its
-  condition is judged. With a node binding, the condition applies to the
+  its `request_id`, while a replay of a write that landed is normally absorbed
+  before its condition is judged — not when the server let that key go (a
+  write committed without its done marker, an `UNAVAILABLE` that may have
+  landed, a call cancelled past its lease), so a read-modify-write loop should
+  also record in the item what it applied, as the guide's example does. With a
+  node binding, the condition applies to the
   document and the node is not written when the document is refused. `put_node`
   takes no condition: a single conditional node is a one-item `put_nodes`. An
   empty version is a `RociaDbError::Validation` before any call. **A server
@@ -149,8 +153,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the neighbor's and the edge's JSON on a neighbor read, byte ranges on
   `Download` and the `GT`/`GTE`/`LT`/`LTE` query operators, and changes no
   existing field. `proto/CONTRACT` reads `1.1.0`, and `scripts/check-proto.sh`
-  also accepts a release candidate's version there. Every existing call behaves
-  as before, against any server.
+  also accepts a release candidate's version there. Every existing call keeps
+  its signature and sends the same request, against any server. Against a
+  1.1.0 server, two existing behaviours change on the server's side: more
+  `ABORTED` around a busy node (next entries), and a download of a corrupt
+  file — one of its stored chunks shorter than the chunk size the file was
+  recorded with — fails with `INTERNAL` where 1.0 ran on to a `NOT_FOUND`. A
+  missing chunk is still `NOT_FOUND`.
 - **Two `FileMetadata` of the same bytes can now compare unequal.** Its
   `PartialEq` covers the new `version` field, which a 1.1.0 server changes on
   every upload. Code that compared two `stat_file` results to detect a change of
@@ -166,10 +175,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller.
 - **`ABORTED` has a new cause on a rocia-db 1.1.0 `tikv` backend, now
   documented.** An `add_edge` locks both its endpoint nodes until it commits,
-  so a `put_node` or `delete_node` committed on either of them meanwhile fails
-  the edge write with `ABORTED` — likelier the busier the node. Replay an
-  `add_edges` around such a node under `RociaDbClient::retry`, with an explicit
-  `request_id` on every `EdgeInput`; see *Edges around a busy node* in
+  and of an edge write and an overlapping `put_node`, `put_nodes`, node
+  binding of `put_document` or `delete_node` on one of those nodes, whichever
+  commits second fails with `ABORTED` — the node write as much as the edge
+  write, likelier the busier the node. Retry either with the same call and the
+  same `request_id`; replay an `add_edges` around such a node under
+  `RociaDbClient::retry`, with an explicit `request_id` on every `EdgeInput`
+  and a policy long enough to outlast a key an interrupted attempt still holds
+  (300 s by default); see *Edges around a busy node* in
   `docs/errors-and-retries.md`. `batch_put_documents`, like `put_document`,
   gets the server's five internal retries before `ABORTED` surfaces.
 - **The one-method rule now reads "one method per operation and per result

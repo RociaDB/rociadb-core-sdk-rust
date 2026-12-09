@@ -599,7 +599,11 @@ pub struct Page<T> {
 /// [`put_document`](RociaDbClient::put_document) with a [`NodeBinding`]
 /// issues two writes and deliberately reuses the one `request_id` for both:
 /// the dedup scope includes the operation, so the `PutDoc` and `PutNode`
-/// markers cannot collide, and replaying the whole call stays idempotent.
+/// markers cannot collide, and replaying the whole call under the same
+/// caller-supplied `request_id` stays idempotent. A generated key is new on
+/// every call, so replaying it does not; see
+/// [`put_document`](RociaDbClient::put_document) for what that means for a
+/// conditional write.
 /// [`upload_file_stream`](RociaDbClient::upload_file_stream) generates
 /// nothing at all — it forwards whatever the caller put on the first
 /// message of the stream.
@@ -641,9 +645,22 @@ impl WriteOptions {
 ///
 /// The server compares and writes atomically: of two writers that pass the
 /// same version, one succeeds and the other gets the mismatch. A replay of a
-/// write that already landed is recognised by its `request_id` *before* the
-/// condition is judged, so it succeeds even though the version it carries is
-/// stale by then — which is why a retry must keep the same `request_id`.
+/// write that already landed is normally recognised by its `request_id`
+/// *before* the condition is judged, so it succeeds even though the version
+/// it carries is stale by then — which is why a retry must keep the same
+/// `request_id`.
+///
+/// Normally, not always. The server lets the key go when a write committed
+/// but recording it as done failed, and after an `UNAVAILABLE` (reason
+/// `write_timeout` or `storage_unavailable`) whose write may still have
+/// landed; a call cancelled by its deadline holds the key for up to
+/// `gc.request_lease_secs` (300 s by default), answering `ABORTED` meanwhile,
+/// and the next attempt after that runs afresh. A replay judged afresh
+/// compares its stale version and is refused with `version_mismatch`
+/// although the write landed. So the key makes a single write safe to
+/// replay, but a read-modify-write loop also needs the item itself to record
+/// what was applied to it — see *Writing without overwriting* in
+/// `docs/documents.md`.
 ///
 /// **A server older than rocia-db 1.1.0 ignores the condition and writes
 /// anyway**, as if none had been set. A version read back as `None` (see

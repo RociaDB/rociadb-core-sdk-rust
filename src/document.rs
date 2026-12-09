@@ -138,7 +138,9 @@ pub struct DocumentWriteOptions {
     /// whatever is stored. With a [`node_binding`](Self::node_binding), the
     /// condition applies to the document only: the node write stays
     /// unconditional, and it is not sent at all when the document write is
-    /// refused.
+    /// refused. Retrying a conditional write with a binding needs a
+    /// [`request_id`](Self::request_id) of your own: see
+    /// [`RociaDbClient::put_document`].
     pub condition: Option<WriteCondition>,
 }
 
@@ -723,10 +725,20 @@ impl RociaDbClient {
     /// second write **is not atomic** with the first: the document is
     /// written first and the node second, so if the node write fails the
     /// document is left in place without its binding. Callers that need
-    /// both or neither must handle that themselves — by retrying (the two
-    /// writes share one idempotency key, so a replay of the whole call is
-    /// safe), or by treating a document without its expected node as
-    /// needing repair.
+    /// both or neither must handle that themselves — by retrying the whole
+    /// call, or by treating a document without its expected node as needing
+    /// repair. The two writes share one idempotency key, so a retry under
+    /// the **same** key absorbs the document write that landed and writes
+    /// the node. That takes a `request_id` you set yourself: a generated key
+    /// is new on every call, so with a
+    /// [`condition`](DocumentWriteOptions::condition) the retried document
+    /// write is judged afresh against a version it has itself replaced, and
+    /// refused — the node still unwritten. Without a condition, a retry under
+    /// a new key rewrites the same document and then the node, which is
+    /// harmless. Even under the same key, the server can let the key of a
+    /// write that landed go (see [`WriteCondition`]): a conditional retry
+    /// refused with `version_mismatch` after a failed node write is
+    /// ambiguous, so read the document back to tell whether yours landed.
     ///
     /// See the [idempotency key
     /// defaults](WriteOptions#idempotency-key-defaults) for the key used
@@ -748,7 +760,8 @@ impl RociaDbClient {
         // before the document request consumes it. Reusing the one key
         // across both writes is deliberate: the server's dedup scope
         // includes the operation, so the `PutDoc` and `PutNode` markers
-        // cannot collide, and replaying the whole call stays idempotent.
+        // cannot collide, and replaying the whole call under the same
+        // caller-supplied key stays idempotent.
         let node_request = options
             .node_binding
             .as_ref()

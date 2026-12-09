@@ -1410,3 +1410,152 @@ async fn batch_rpcs_against_rocia_db_1_0_are_unimplemented() {
         .expect_err("a 1.0 server has no BatchPutDoc");
     assert_eq!(error.code(), Some(Code::Unimplemented), "got: {error}");
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Account {
+    balance: i64,
+    #[serde(default)]
+    applied: Vec<String>,
+}
+
+/// The read-modify-write loop *Writing without overwriting* in
+/// `docs/documents.md` documents, run for real.
+async fn deposit(
+    client: &rociadb_sdk::RociaDbClient,
+    deposit: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        let read = client
+            .get_document_versioned::<Account>(TENANT, "accounts", "acc-1")
+            .await?;
+        let Some(version) = read.version else {
+            return Err("this server reports no version, so it cannot write conditionally".into());
+        };
+        let mut account = read.value;
+        if account.applied.iter().any(|id| id == deposit) {
+            // An earlier attempt landed, even if its answer never arrived.
+            break;
+        }
+        account.balance += 10;
+        account.applied.push(deposit.to_owned());
+        let options = DocumentWriteOptions::new()
+            .with_request_id(deposit)
+            .with_if_version(version);
+        match client
+            .put_document(TENANT, "accounts", "acc-1", &account, options)
+            .await
+        {
+            Ok(()) => break,
+            Err(error) if error.is_version_mismatch() => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_documented_deposit_is_applied_once_when_the_server_lets_its_key_go() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_document(
+            TENANT,
+            "accounts",
+            "acc-1",
+            &json!({ "balance": 100 }),
+            DocumentWriteOptions::new(),
+        )
+        .await
+        .expect("seeding the account must succeed");
+
+    // The write lands, but its answer is an `UNAVAILABLE` and the server
+    // keeps no record of its key, as after an abandoned storage write.
+    server.land_next_then_fail("PutDoc", Code::Unavailable);
+    let first = deposit(&client, "deposit-7f3a").await;
+    assert!(first.is_err(), "the first attempt reports the failure");
+
+    // The caller retries the operation, as the error table advises.
+    deposit(&client, "deposit-7f3a")
+        .await
+        .expect("the retry must succeed");
+
+    let account: Account = client
+        .get_document(TENANT, "accounts", "acc-1")
+        .await
+        .expect("the account must read back");
+    assert_eq!(account.balance, 110, "the deposit was applied twice");
+}
+
+/// `put_document`'s rustdoc: after a conditional write whose node binding
+/// failed, a retry of the whole call writes the node only under the same,
+/// caller-supplied `request_id`.
+#[tokio::test]
+async fn a_conditional_bound_write_is_completed_by_a_retry_under_its_own_key() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_document(
+            TENANT,
+            "products",
+            "p-1",
+            &json!({ "name": "old" }),
+            DocumentWriteOptions::new(),
+        )
+        .await
+        .expect("seeding must succeed");
+    let version = client
+        .get_document_versioned::<Value>(TENANT, "products", "p-1")
+        .await
+        .expect("read must succeed")
+        .version
+        .expect("a 1.1 server reports a version");
+    let options = || {
+        DocumentWriteOptions::new()
+            .with_if_version(version.clone())
+            .with_node_binding(NodeBinding::new("product", "catalog"))
+    };
+    let body = json!({ "name": "new" });
+
+    // The document lands; the node write behind it fails.
+    server.fail_next("PutNode", 1, Code::Unavailable);
+    client
+        .put_document(
+            TENANT,
+            "products",
+            "p-1",
+            &body,
+            options().with_request_id("rename-p-1"),
+        )
+        .await
+        .expect_err("the node write failed");
+
+    // Replayed under a key the SDK generates afresh: judged on the version
+    // the first call replaced, and refused before the node.
+    let error = client
+        .put_document(TENANT, "products", "p-1", &body, options())
+        .await
+        .expect_err("a generated key makes the replay a new conditional write");
+    assert!(error.is_version_mismatch(), "got: {error:?}");
+    let missing = client
+        .get_node::<Value>(TENANT, "catalog", "product:p-1")
+        .await
+        .expect_err("the refused replay wrote no node");
+    assert!(missing.is_not_found(), "got: {missing:?}");
+
+    // Replayed under the first call's own key: the document write is
+    // absorbed, and the node is written.
+    client
+        .put_document(
+            TENANT,
+            "products",
+            "p-1",
+            &body,
+            options().with_request_id("rename-p-1"),
+        )
+        .await
+        .expect("a replay under the same key completes the call");
+    client
+        .get_node::<Value>(TENANT, "catalog", "product:p-1")
+        .await
+        .expect("the retry wrote the node");
+}

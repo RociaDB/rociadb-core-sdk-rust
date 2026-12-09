@@ -256,8 +256,10 @@ that might have to be replayed.
 
 Around a busy node, one reason to replay is new in rocia-db 1.1.0: on the
 `tikv` backend an `add_edge` locks both its endpoint nodes until it commits,
-so a `put_node` or `delete_node` committed on either of them meanwhile fails
-it with `ABORTED`. See [edges around a busy
+and of an edge write and an overlapping `put_node`, `put_nodes`, node
+binding of `put_document` or `delete_node` on one of those nodes, whichever
+commits second fails with `ABORTED` — the node write as much as the edge
+write. See [edges around a busy
 node](errors-and-retries.md#edges-around-a-busy-node) for an `add_edges`
 replayed under `RociaDbClient::retry`.
 

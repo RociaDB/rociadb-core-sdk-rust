@@ -346,6 +346,9 @@ struct State {
     applied_requests: BTreeSet<RequestMarker>,
     /// Scripted failures, oldest first, per RPC.
     failures: HashMap<String, VecDeque<Code>>,
+    /// Set by [`FakeServer::land_next_then_fail`]: failures answered *after*
+    /// the write landed, without its key being kept, oldest first, per RPC.
+    landed_failures: HashMap<String, VecDeque<Code>>,
     /// Bearer tokens the server accepts, or `None` for "any, including none at
     /// all" — the default, which is what every test that is not about
     /// authentication wants. See [`FakeServer::accept_only_tokens`].
@@ -367,7 +370,8 @@ struct State {
     /// successfully and then dies — and that is precisely the shape a caller
     /// of `download_file_verified_to` has to survive, since it has already
     /// written those chunks to the caller's writer by then.
-    download_chunk_failure: Option<(usize, Code)>,
+    /// The third element counts the `Download`s still to tear.
+    download_chunk_failure: Option<(usize, Code, usize)>,
     /// Set by [`FakeServer::fail_upload_before_reading`]: reject `Upload`
     /// without consuming its request stream at all.
     ///
@@ -569,6 +573,20 @@ impl FakeServer {
         }
     }
 
+    /// Let the next `rpc` write land, then answer it with `code` and keep no
+    /// record of its `request_id` — what the real server does when a write
+    /// commits but its storage write is abandoned as timed out
+    /// (`UNAVAILABLE`, `write_timeout`), or when recording the key as done
+    /// fails: the key is let go, so the next call under it runs afresh.
+    /// Only `PutDoc` consults it.
+    pub fn land_next_then_fail(&self, rpc: &str, code: Code) {
+        self.lock()
+            .landed_failures
+            .entry(rpc.to_string())
+            .or_default()
+            .push_back(code);
+    }
+
     /// Sleep `delay` before answering any call of `rpc`.
     pub fn delay(&self, rpc: &str, delay: Duration) {
         self.lock().delays.insert(rpc.to_string(), delay);
@@ -640,7 +658,13 @@ impl FakeServer {
     /// `chunks` of 0 fails before any chunk, which is still distinct from a
     /// rejected opening call: the stream opened.
     pub fn fail_download_after_chunks(&self, chunks: usize, code: Code) {
-        self.lock().download_chunk_failure = Some((chunks, code));
+        self.fail_downloads_after_chunks(1, chunks, code);
+    }
+
+    /// Like [`FakeServer::fail_download_after_chunks`], for each of the next
+    /// `times` downloads: a link that keeps breaking.
+    pub fn fail_downloads_after_chunks(&self, times: usize, chunks: usize, code: Code) {
+        self.lock().download_chunk_failure = (times > 0).then_some((chunks, code, times));
     }
 
     /// Make `ShortestPath` behave as a rocia-db server older than 1.1.0-rc.2,
@@ -1335,6 +1359,16 @@ impl DocumentService for FakeService {
             .entry((request.tenant_id, request.collection))
             .or_default()
             .insert(request.id, request.json);
+        if let Some(code) = state
+            .landed_failures
+            .get_mut("PutDoc")
+            .and_then(VecDeque::pop_front)
+        {
+            return Err(status(
+                code,
+                "scripted PutDoc failure after the write landed",
+            ));
+        }
         state.mark_applied(marker);
         Ok(Response::new(()))
     }
@@ -2439,7 +2473,17 @@ impl FileService for FakeService {
         // Truncating first is what makes the count mean "chunks the caller
         // actually received": `chunks` beyond the file's own length simply
         // means the whole file arrives and then the stream errors.
-        if let Some((deliver, code)) = self.lock().download_chunk_failure.take() {
+        let failure = {
+            let mut state = self.lock();
+            let failure = state.download_chunk_failure.take();
+            if let Some((deliver, code, times)) = failure {
+                if times > 1 {
+                    state.download_chunk_failure = Some((deliver, code, times - 1));
+                }
+            }
+            failure
+        };
+        if let Some((deliver, code, _)) = failure {
             chunks.truncate(deliver);
             chunks.push(Err(Status::new(
                 code,

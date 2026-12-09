@@ -252,16 +252,33 @@ client-side is expected there, not a sign of an outage.
 
 Since rocia-db 1.1.0, an `add_edge` on the `tikv` backend holds a lock on
 **both its endpoint nodes** until it commits, so that a concurrent
-`delete_node` cannot leave an edge pointing at a node that is gone. A
-`put_node` or a `delete_node` committed on either endpoint in that window
-fails the edge write with `ABORTED`. The busier the node — a hub whose own
-properties are rewritten while edges are being added to it — the likelier
-that is, and an `add_edges` batch around such a node can meet it more than
-once.
+`delete_node` cannot leave an edge pointing at a node that is gone. The
+conflict cuts **both ways**: of an edge write and a write to one of its
+endpoints that overlap — `put_node`, `put_nodes`, the node binding of
+`put_document`, `delete_node` — whichever commits second fails with
+`ABORTED`. So a node write can now fail where it did not on 1.0, because an
+edge to that node was being added, and an edge write because its node was
+being rewritten. The busier the node — a hub whose own properties are
+rewritten while edges are being added to it — the likelier that is, and an
+`add_edges` batch around such a node can meet it more than once. The node
+writes are retried the same way: the same call, the same `request_id`.
 
 `add_edges` stops at the first error, so replay the whole batch under
 `RociaDbClient::retry` with an explicit `request_id` on every `EdgeInput`:
 each replay skips the edges that already landed and writes the rest.
+
+Two different `ABORTED` can reach that loop, and they last very different
+times. The lock conflict clears in milliseconds, which the first, quick
+retries cover. The other is a key still reserved: an edge whose earlier
+attempt was cut off on the client side — by `request_timeout`, a dropped
+connection, a cancelled task — keeps its `request_id` reserved on the server
+until that attempt finishes, or for up to `gc.request_lease_secs` (300 s by
+default) if it never does, and every replay meanwhile is refused with
+`ABORTED` ("already in flight"). A policy that gives up within a second turns
+that into a failure the server would have resolved, so the one below starts
+fast and grows to a minute between attempts, its last attempts landing past
+the lease. `with_retry_unavailable(true)` is safe here because every edge
+carries a key of its own.
 
 ```rust,no_run
 # use rociadb_sdk::{EdgeInput, RetryPolicy, RociaDbBuilder};
@@ -270,9 +287,14 @@ each replay skips the edges that already landed and writes the rest.
 # #[tokio::main]
 # async fn main() -> rociadb_sdk::Result<()> {
 # let client = RociaDbBuilder::new().disable_auth().build().await?;
+// Quick at first, for the lock conflict; then up to a minute between
+// attempts, so that the last ones outlast a key an interrupted attempt still
+// holds (up to 300 s). About eight minutes in all on average, sixteen at most.
 let policy = RetryPolicy::new()
-    .with_max_attempts(5)
-    .with_base_delay(Duration::from_millis(50));
+    .with_max_attempts(25)
+    .with_base_delay(Duration::from_millis(100))
+    .with_max_delay(Duration::from_secs(60))
+    .with_retry_unavailable(true);
 
 // Every key is minted once, outside the closure: a replay carries the same
 // ones, so the server recognizes the edges that already landed.

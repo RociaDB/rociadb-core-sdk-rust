@@ -11,6 +11,7 @@ use rociadb_sdk::{
     Bytes, DownloadRange, DownloadResponse, FileStreamUploadOptions, FileUploadOptions,
     RociaDbError, UploadRequest, WriteOptions,
 };
+use sha2::{Digest, Sha256};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -1832,4 +1833,109 @@ async fn an_invalid_range_is_refused_before_any_call() {
         );
     }
     assert_eq!(server.call_count("Download"), 0);
+}
+
+/// The resume algorithm `docs/files.md` documents, run for real: the version
+/// is pinned from `stat`, taken before the first byte, and each interrupted
+/// part resumes from the bytes already received.
+async fn resume_download(
+    client: &rociadb_sdk::RociaDbClient,
+    file_id: &str,
+    stat: rociadb_sdk::FileMetadata,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let Some(version) = stat.version else {
+        return Ok(client.download_file(TENANT, BUCKET, file_id).await?);
+    };
+    let mut received: Vec<u8> = Vec::new();
+    for _attempt in 0..3 {
+        let range = DownloadRange::new()
+            .with_offset(received.len() as u64)
+            .with_if_version(version.clone());
+        let mut stream = client
+            .download_file_range(TENANT, BUCKET, file_id, range)
+            .await?;
+        let mut complete = false;
+        loop {
+            match stream.message().await {
+                Ok(Some(message)) => received.extend_from_slice(&message.chunk),
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
+                Err(_interrupted) => break,
+            }
+        }
+        if received.len() as u64 > stat.size_bytes {
+            received.clear();
+            continue;
+        }
+        if complete && received.len() as u64 == stat.size_bytes {
+            if Sha256::digest(&received).as_slice() != stat.checksum.as_slice() {
+                return Err("the bytes received do not match the file's checksum".into());
+            }
+            return Ok(received);
+        }
+    }
+    Err("the download kept failing".into())
+}
+
+#[tokio::test]
+async fn the_documented_resume_reassembles_an_interrupted_download() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let bytes = seed_file(&client, "resumed.bin", 200_000).await;
+    let stat = client
+        .stat_file(TENANT, BUCKET, "resumed.bin")
+        .await
+        .expect("stat must succeed");
+    server.fail_download_after_chunks(1, Code::Unavailable);
+
+    let received = resume_download(&client, "resumed.bin", stat)
+        .await
+        .expect("the second part completes the file");
+    assert_eq!(received, bytes);
+}
+
+#[tokio::test]
+async fn the_documented_resume_survives_an_older_instance_ignoring_the_range() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let bytes = seed_file(&client, "rolling.bin", 200_000).await;
+    // The stat reaches a 1.1 instance and reports a version; every download
+    // after it reaches an instance still on 1.0, as during a rolling upgrade,
+    // which ignores the range and sends the whole file from byte 0.
+    let stat = client
+        .stat_file(TENANT, BUCKET, "rolling.bin")
+        .await
+        .expect("stat must succeed");
+    server.act_as_rocia_db_1_0();
+    server.fail_download_after_chunks(1, Code::Unavailable);
+
+    let received = resume_download(&client, "rolling.bin", stat)
+        .await
+        .expect("the resume ends with the file or an error, never a wrong file");
+    assert_eq!(received.len(), bytes.len(), "no byte appended twice");
+    assert_eq!(received, bytes);
+}
+
+#[tokio::test]
+async fn the_documented_resume_gives_up_with_an_error_not_a_truncated_file() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_file(&client, "flaky.bin", 200_000).await;
+    let stat = client
+        .stat_file(TENANT, BUCKET, "flaky.bin")
+        .await
+        .expect("stat must succeed");
+
+    // Every attempt the algorithm makes breaks after one chunk.
+    server.fail_downloads_after_chunks(3, 1, Code::Unavailable);
+
+    match resume_download(&client, "flaky.bin", stat).await {
+        Ok(received) => panic!(
+            "a download that never completed returned Ok with {} of 200000 bytes",
+            received.len()
+        ),
+        Err(error) => assert!(error.to_string().contains("kept failing"), "got: {error}"),
+    }
 }

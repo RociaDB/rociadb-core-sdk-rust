@@ -443,55 +443,85 @@ the transfer.
 | `with_if_version(v)` | any version | serve only while the published version is `v`, a `FileMetadata::version` read earlier; otherwise `FAILED_PRECONDITION`, reason `version_mismatch` (`is_version_mismatch()`). Empty is a `RociaDbError::Validation`. An absent file stays `NOT_FOUND` |
 
 To resume a download, pin the version **when it starts** and ask for each
-part with it, from the number of bytes already received:
+part with it, from the number of bytes already received; then check what you
+assembled against the size and checksum read at the start, since nothing
+else proves the parts fit together. The stream hands back a raw
+`tonic::Status`, hence the boxed error; the digest here comes from the `sha2`
+crate:
 
 ```rust,no_run
-use rociadb_sdk::{DownloadRange, RociaDbBuilder};
+use rociadb_sdk::{DownloadRange, RociaDbClient};
+use sha2::{Digest, Sha256};
 
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let client = RociaDbBuilder::new().disable_auth().build().await?;
-let stat = client.stat_file("tenant-1", "assets", "video.mp4").await?;
-let Some(version) = stat.version else {
-    // A server older than rocia-db 1.1.0 ignores ranges: no resuming.
-    let _whole = client.download_file("tenant-1", "assets", "video.mp4").await?;
-    return Ok(());
-};
-let mut received = Vec::new();
-'attempts: for _attempt in 0..3 {
-    let range = DownloadRange::new()
-        .with_offset(received.len() as u64)
-        .with_if_version(version.clone());
-    let mut stream = client
-        .download_file_range("tenant-1", "assets", "video.mp4", range)
-        .await?;
-    loop {
-        match stream.message().await {
-            Ok(Some(message)) => received.extend_from_slice(&message.chunk),
-            Ok(None) => break 'attempts,
-            Err(_interrupted) => continue 'attempts,
+async fn download_resuming(
+    client: &RociaDbClient,
+    file_id: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let stat = client.stat_file("tenant-1", "assets", file_id).await?;
+    let Some(version) = stat.version else {
+        // A server older than rocia-db 1.1.0 ignores ranges: no resuming.
+        return Ok(client.download_file("tenant-1", "assets", file_id).await?);
+    };
+    let mut received = Vec::new();
+    for _attempt in 0..3 {
+        let range = DownloadRange::new()
+            .with_offset(received.len() as u64)
+            .with_if_version(version.clone());
+        // A `version_mismatch` here means the file was replaced since the
+        // download started: what was received belongs to no current file.
+        let mut stream = client
+            .download_file_range("tenant-1", "assets", file_id, range)
+            .await?;
+        let mut complete = false;
+        loop {
+            match stream.message().await {
+                Ok(Some(message)) => received.extend_from_slice(&message.chunk),
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
+                // Interrupted: resume from what arrived.
+                Err(_interrupted) => break,
+            }
+        }
+        if received.len() as u64 > stat.size_bytes {
+            // An older instance ignored the range and sent the file from
+            // byte 0 again: what is held is no longer a prefix. Start over.
+            received.clear();
+            continue;
+        }
+        if complete && received.len() as u64 == stat.size_bytes {
+            if Sha256::digest(&received).as_slice() != stat.checksum.as_slice() {
+                return Err("the bytes received do not match the file's checksum".into());
+            }
+            return Ok(received);
         }
     }
+    Err("the download kept failing".into())
 }
-# Ok(())
-# }
 ```
 
 Three things the range does not do:
 
 - **A server older than rocia-db 1.1.0 ignores all three fields** and serves
   the whole file from byte 0, without an error. Appended to the bytes
-  already received, that would corrupt the result silently — hence the
-  check that `stat.version` is `Some` before relying on a range.
+  already received, that would corrupt the result silently. When every
+  instance is older, `stat.version` is `None` and the example falls back to
+  a whole download. During a rolling upgrade, though, the `stat_file` can
+  reach a 1.1 instance and a part an older one: the size and checksum checks
+  are what catch that — a part restarted from byte 0 overshoots the size, and
+  any other mix fails the digest. The result is an error, never a wrong file.
 - **Reading the version again at resume time defeats the pin**: it names
   whatever is published by then, and the end of a new upload would be
   appended to the start of the old one. A `version_mismatch` is the signal
   that the file changed under the download: start over.
 - **No checksum covers a range.** `FileMetadata::checksum` is the digest of
   the whole file, so a part cannot be checked on its own, and the verifying
-  downloads below take no range. A resumed download can be checked once
+  downloads below take no range. A resumed download can only be checked once
   complete, by hashing every byte received against the checksum of the
-  version it was pinned to.
+  version it was pinned to — which is why the example returns nothing before
+  that check. The checksum proves what the verified downloads prove, and no
+  more: see below.
 
 ### The verified downloads, and what they actually prove
 

@@ -561,11 +561,17 @@ impl RociaDbError {
     /// Since rocia-db 1.1.0, an [`add_edge`](crate::RociaDbClient::add_edge)
     /// on `tikv` holds a lock on both its endpoint nodes until it commits, so
     /// that a concurrent [`delete_node`](crate::RociaDbClient::delete_node)
-    /// cannot leave an edge to a node that is gone: a `put_node` or
-    /// `delete_node` committed on either endpoint meanwhile fails the edge
-    /// write with `ABORTED`. The busier the node, the likelier — see
+    /// cannot leave an edge to a node that is gone. The conflict cuts both
+    /// ways: of an edge write and an overlapping write to one of its
+    /// endpoints — [`put_node`](crate::RociaDbClient::put_node),
+    /// [`put_nodes`](crate::RociaDbClient::put_nodes), the node binding of
+    /// [`put_document`](crate::RociaDbClient::put_document),
+    /// [`delete_node`](crate::RociaDbClient::delete_node) — whichever
+    /// commits second fails with `ABORTED`, so a node write can now meet it
+    /// where it did not on 1.0. The busier the node, the likelier — see
     /// `docs/errors-and-retries.md` for retrying an
-    /// [`add_edges`](crate::RociaDbClient::add_edges) around one.
+    /// [`add_edges`](crate::RociaDbClient::add_edges) around one, including
+    /// for long enough to outlast the request lease below.
     ///
     /// The same code also covers a concurrent duplicate of a call carrying
     /// a `request_id` that is still in flight: the server cannot yet say

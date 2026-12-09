@@ -59,13 +59,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 struct Account {
     balance: i64,
+    /// The operations already applied, so that none is applied twice.
+    #[serde(default)]
+    applied: Vec<String>,
 }
 
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
-// One key for the whole operation, kept across attempts: see below.
-let request_id = "deposit-7f3a";
+// One id for the whole operation, kept across attempts: see below.
+let deposit = "deposit-7f3a";
 loop {
     let read = client
         .get_document_versioned::<Account>("tenant-1", "accounts", "acc-1")
@@ -74,9 +77,14 @@ loop {
         return Err("this server reports no version, so it cannot write conditionally".into());
     };
     let mut account = read.value;
+    if account.applied.iter().any(|id| id == deposit) {
+        // An earlier attempt landed, even if its answer never arrived.
+        break;
+    }
     account.balance += 10;
+    account.applied.push(deposit.to_owned());
     let options = DocumentWriteOptions::new()
-        .with_request_id(request_id)
+        .with_request_id(deposit)
         .with_if_version(version);
     match client
         .put_document("tenant-1", "accounts", "acc-1", &account, options)
@@ -105,12 +113,25 @@ content have the same version. It is opaque: compare it for equality only.
 The listings report none; read the one document you mean to rewrite with
 `get_document_versioned`.
 
-Keep **one `request_id` for the whole loop**. The server does not keep the key
-of a refused write, so the next attempt under the same key is judged afresh.
-A write that landed but whose answer was lost, on the other hand, did keep it:
-the next attempt is recognised as a replay and absorbed — before its now-stale
-version is even compared — instead of adding 10 a second time. A fresh key per
-attempt would lose that protection.
+Keep **one `request_id` for the whole loop**, and **record the operation in
+the document** as well. The server does not keep the key of a refused write,
+so the next attempt under the same key is judged afresh. A write that landed
+but whose answer was lost usually did keep it, and the next attempt is then
+absorbed as a replay before its now-stale version is even compared.
+
+Usually, not always. The server lets the key go when the write committed but
+recording it as done failed, and when a write fails without its outcome being
+known — `UNAVAILABLE`, reason `write_timeout` or `storage_unavailable`, after
+which the write may still have landed. A call cancelled by its deadline holds
+its key for up to `gc.request_lease_secs` (300 s by default): attempts meanwhile
+fail with `ABORTED`, and the next one after it runs afresh. In each case an
+attempt judged afresh compares the stale version, is refused with
+`version_mismatch`, and reads back a balance that already includes the
+deposit — which is why the loop checks `applied` before adding 10 again. A
+key makes a single write safe to replay; it cannot make a read-modify-write
+loop exactly-once on its own, because only the document can say what was
+applied to it. (A real schema would bound that list, or keep one document per
+operation.)
 
 The server compares and writes atomically: of two writers that pass the same
 version, one succeeds. On a deployment of several instances, a read served
@@ -244,9 +265,20 @@ representable, and the only place a transposition can happen is the single
 first and the node second, so a failed node write leaves the document in
 place without its binding. Both writes deliberately share one `request_id` —
 the server's dedup scope includes the operation, so the `PutDoc` and
-`PutNode` markers cannot collide — which makes replaying the whole call
-safe. Callers that need both or neither either retry, or treat a document
-without its expected node as needing repair.
+`PutNode` markers cannot collide — which makes replaying the whole call under
+the **same** `request_id` safe: the document write that landed is absorbed and
+the node is written. Callers that need both or neither either retry that way,
+or treat a document without its expected node as needing repair.
+
+Retrying that way takes a `request_id` of your own. The generated one is new
+on every call, so with a condition the retried document write is judged
+afresh against a version it has itself replaced, and refused — the node still
+unwritten. Without a condition, a retry under a new key rewrites the same
+document and then the node, which is harmless. Even under the same key the
+server can let the key of a landed write go, as *Writing without overwriting*
+explains: a conditional retry refused with `version_mismatch` after a failed
+node write is ambiguous, so read the document back to tell whether yours
+landed.
 
 ## Listing, searching and querying
 

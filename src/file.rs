@@ -1376,11 +1376,15 @@ impl RociaDbClient {
     /// before the first byte — and ask for every part with it, each from the
     /// number of bytes already received. Reading the version again at resume
     /// time would pin whatever was published by then, and append a new
-    /// upload's end to an old one's start. The stream hands back a raw
-    /// `tonic::Status`, hence the boxed error:
+    /// upload's end to an old one's start. Then check what you assembled
+    /// against the size and the checksum that same `stat_file` reported:
+    /// nothing else proves the parts fit together. The stream hands back a
+    /// raw `tonic::Status`, hence the boxed error; the digest here comes from
+    /// the `sha2` crate:
     ///
     /// ```rust,no_run
     /// # use rociadb_sdk::{DownloadRange, RociaDbClient};
+    /// use sha2::{Digest, Sha256};
     /// # async fn fetch(client: &RociaDbClient) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     /// let stat = client.stat_file("tenant-1", "assets", "video.mp4").await?;
     /// let Some(version) = stat.version else {
@@ -1397,13 +1401,29 @@ impl RociaDbClient {
     ///     let mut stream = client
     ///         .download_file_range("tenant-1", "assets", "video.mp4", range)
     ///         .await?;
+    ///     let mut complete = false;
     ///     loop {
     ///         match stream.message().await {
     ///             Ok(Some(message)) => received.extend_from_slice(&message.chunk),
-    ///             Ok(None) => return Ok(received),
+    ///             Ok(None) => {
+    ///                 complete = true;
+    ///                 break;
+    ///             }
     ///             // Interrupted: resume from what arrived.
     ///             Err(_) => break,
     ///         }
+    ///     }
+    ///     if received.len() as u64 > stat.size_bytes {
+    ///         // An older instance ignored the range and sent the file from
+    ///         // byte 0 again: what is held is no longer a prefix. Start over.
+    ///         received.clear();
+    ///         continue;
+    ///     }
+    ///     if complete && received.len() as u64 == stat.size_bytes {
+    ///         if Sha256::digest(&received).as_slice() != stat.checksum.as_slice() {
+    ///             return Err("the bytes received do not match the file's checksum".into());
+    ///         }
+    ///         return Ok(received);
     ///     }
     /// }
     /// Err("the download kept failing".into())
@@ -1412,9 +1432,13 @@ impl RociaDbClient {
     ///
     /// **A server older than rocia-db 1.1.0 ignores all three fields** and
     /// serves the whole file from byte 0, with no error: appended to bytes
-    /// already received, it would corrupt the result silently. Check that
-    /// [`FileMetadata::version`] is `Some` before relying on a range, as
-    /// above.
+    /// already received, it would corrupt the result silently. When every
+    /// instance is older, [`FileMetadata::version`] is `None` and the example
+    /// falls back to a whole download. During a rolling upgrade, though, the
+    /// `stat_file` can reach a 1.1 instance and a part an older one: the size
+    /// and checksum checks are what catch that — a part restarted from byte 0
+    /// overshoots the size, and any other mix fails the digest. The result is
+    /// an error, never a wrong file.
     ///
     /// # No checksum covers a range
     ///
@@ -1422,9 +1446,10 @@ impl RociaDbClient {
     /// the bytes of a range cannot be checked against it on their own; the
     /// verifying downloads ([`RociaDbClient::download_file_verified`] and
     /// [`RociaDbClient::download_file_verified_to`]) take no range for that
-    /// reason. A resumed download can be checked once it is complete, by
-    /// hashing every byte received — the first part included — and comparing
-    /// the digest with the checksum of the version it was pinned to.
+    /// reason. A resumed download can only be checked once it is complete,
+    /// by hashing every byte received — the first part included — and
+    /// comparing the digest with the checksum of the version it was pinned
+    /// to, as the example does before it returns anything.
     pub async fn download_file_range(
         &self,
         tenant_id: &str,
