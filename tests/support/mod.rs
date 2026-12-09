@@ -2399,8 +2399,11 @@ impl FileService for FakeService {
                 .cloned()
                 .ok_or_else(|| not_found(format!("file {} not found", request.file_id)))?
         };
-        if let Some(expected) = &request.if_version
-            && *expected != file.version
+        // Not a let chain: the crate's MSRV, 1.85, predates them.
+        if request
+            .if_version
+            .as_ref()
+            .is_some_and(|expected| *expected != file.version)
         {
             return Err(version_mismatch(
                 "if_version does not match the published version: the file was replaced",
