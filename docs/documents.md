@@ -143,12 +143,55 @@ let queried = client
 # }
 ```
 
-`DocumentQueryOperator` is `Eq`, `In` or `Contains`;
-`DocumentQuerySortDirection` is `Asc` or `Desc`. How many values an operator
-expects is the server's contract, not the SDK's: `Eq` and `Contains` take
-one, `In` takes the set to match. Filters combine with logical **AND**, and
-results are always tie-broken by document id, so the ordering is total and
-stable across pages.
+`DocumentQueryOperator` is `Eq`, `In`, `Contains`, or one of the four
+comparisons `Gt`, `Gte`, `Lt` and `Lte`; `DocumentQuerySortDirection` is
+`Asc` or `Desc`. How many values an operator expects is the server's
+contract, not the SDK's: `Eq`, `Contains` and the comparisons take one, `In`
+takes the set to match. Filters combine with logical **AND**, and results are
+always tie-broken by document id, so the ordering is total and stable across
+pages.
+
+### Comparisons
+
+```rust,no_run
+use rociadb_sdk::{DocumentQueryFilter, DocumentQueryOperator};
+use serde_json::{Value, json};
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+// Everything created on 6 December, UTC: two comparisons on one field.
+let filters = [
+    DocumentQueryFilter::new("created_at", DocumentQueryOperator::Gte, vec![json!("2026-12-06")]),
+    DocumentQueryFilter::new("created_at", DocumentQueryOperator::Lt, vec![json!("2026-12-07")]),
+];
+let that_day = client
+    .query_documents::<Value>("tenant-1", "orders", &filters, &[], Some(50), None)
+    .await?;
+# let _ = that_day;
+# Ok(())
+# }
+```
+
+A comparison takes one bound, a JSON number or string, and **keeps only
+values of the bound's type**: `Gt 3` matches `5` and `5.0` but never the
+string `"9"`, a `null`, or a document without the field. A string bound
+compares byte by byte, which is what orders ISO 8601 dates written in one
+format. A `null`, boolean, array or object bound is `INVALID_ARGUMENT`.
+
+Several comparisons on one field narrow to one range of the server's range
+index. On `id`, a comparison only narrows what another filter selected: on
+its own it is refused like a `Contains` term too short to index.
+
+Right after an upgrade from a release without the range index, the server
+fills it in the background for the documents already written. Until then, a
+query whose only indexable filters are comparisons is refused with
+`UNAVAILABLE`, reason `range_index_building`: retry later, or add an `Eq`,
+`In` or `Contains` filter, whose candidates the comparison then narrows. A
+fresh install has nothing to wait for.
+
+The comparisons need **rocia-db 1.1.0** or later: an older server refuses a
+query that uses one with `INVALID_ARGUMENT`.
 
 ### Which document is which: `ids`
 
@@ -223,6 +266,7 @@ RPC itself.
 | JSON payload size | The encoded payload of `put_document`, `put_node` and `add_edge` must not exceed the server's `limits.max_doc_bytes`, **2 MiB by default**. Larger payloads are `INVALID_ARGUMENT`. |
 | `search_documents` value | Must serialize to a JSON **scalar** — a string, number, bool or null. An object or array is `INVALID_ARGUMENT`. |
 | `query_documents` with `Contains` | Case-insensitive substring match, but a term shorter than **3 characters is not indexable**. A query in which *no* filter is indexable is refused with `INVALID_ARGUMENT` rather than served from a full scan — pair a short term with an `Eq` or `In` filter on another field. |
+| `query_documents` with a comparison | One bound, a number or a string; any other bound is `INVALID_ARGUMENT`, and so is a comparison on `id` with no other indexable filter. While the range index is being built after an upgrade, a query with no indexable filter but comparisons is `UNAVAILABLE`, reason `range_index_building`. See [Comparisons](#comparisons). |
 | Page limits | `limit == 0` is rejected client-side with `RociaDbError::Validation`; the server's own ceiling (`limits.max_page_size`, 200 by default) is its to enforce. See [pagination](pagination.md). |
 
 The graph-side rules — node payloads having to be JSON objects, edge

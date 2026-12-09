@@ -1074,13 +1074,73 @@ fn matches_filter(document: &Value, filter: &pb::QueryFilter) -> Result<bool, St
         pb::QueryOperator::Unspecified => {
             return Err(invalid_argument("query operator must be specified"));
         }
-        pb::QueryOperator::Gt
-        | pb::QueryOperator::Gte
-        | pb::QueryOperator::Lt
-        | pb::QueryOperator::Lte => {
-            return Err(Status::unimplemented("comparison operators"));
+        pb::QueryOperator::Gt => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_gt)
+        }
+        pb::QueryOperator::Gte => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_ge)
+        }
+        pb::QueryOperator::Lt => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_lt)
+        }
+        pb::QueryOperator::Lte => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_le)
         }
     })
+}
+
+/// Whether `operator` is one of the four comparisons 1.1.0 added.
+fn is_comparison(operator: i32) -> bool {
+    [
+        pb::QueryOperator::Gt,
+        pb::QueryOperator::Gte,
+        pb::QueryOperator::Lt,
+        pb::QueryOperator::Lte,
+    ]
+    .iter()
+    .any(|comparison| *comparison as i32 == operator)
+}
+
+/// Refuse a filter before any document is read, as the server does: a
+/// comparison is `INVALID_ARGUMENT` on a 1.0 server, and on a 1.1 one unless
+/// it carries exactly one bound that is a number or a string.
+fn validate_filter(filter: &pb::QueryFilter, rocia_db_1_0: bool) -> Result<(), Status> {
+    if !is_comparison(filter.operator) {
+        return Ok(());
+    }
+    if rocia_db_1_0 {
+        return Err(invalid_argument(format!(
+            "unknown query operator {}",
+            filter.operator
+        )));
+    }
+    let bound = match filter.values_json.as_slice() {
+        [bound] => serde_json::from_slice::<Value>(bound)
+            .map_err(|error| invalid_argument(format!("bound is not JSON: {error}")))?,
+        _ => return Err(invalid_argument("a comparison takes exactly one bound")),
+    };
+    if bound.is_number() || bound.is_string() {
+        Ok(())
+    } else {
+        Err(invalid_argument(
+            "a comparison bound is a number or a string",
+        ))
+    }
+}
+
+/// The server's comparison rule: numbers against numbers as `f64`, strings
+/// against strings byte by byte, and nothing across types — `None` then, so
+/// no comparison matches.
+fn compare_same_type(field: &Value, bound: Option<&Value>) -> Option<Ordering> {
+    match (field, bound?) {
+        (Value::Number(field), Value::Number(bound)) => {
+            field.as_f64()?.partial_cmp(&bound.as_f64()?)
+        }
+        (Value::String(field), Value::String(bound)) => {
+            Some(field.as_bytes().cmp(bound.as_bytes()))
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1221,6 +1281,9 @@ impl DocumentService for FakeService {
         self.enter_unary("QueryDoc", &request).await?;
         let request = request.into_inner();
         let state = self.lock();
+        for filter in &request.filters {
+            validate_filter(filter, state.rocia_db_1_0)?;
+        }
         let mut matching: Vec<(String, Vec<u8>)> = Vec::new();
         if let Some(collection) = state
             .documents

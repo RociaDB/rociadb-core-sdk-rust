@@ -1,5 +1,6 @@
 //! Document RPCs against the in-process server: round trips, the graph node
-//! binding, idempotent deletes, the three paginated reads, and the two things
+//! binding, idempotent deletes, the three paginated reads and the range
+//! comparisons of `query_documents`, and the two things
 //! only the wire can prove — that a caller's `request_id` reaches the server
 //! and that a missing document comes back as `NOT_FOUND` with the server's
 //! `reason`.
@@ -665,6 +666,123 @@ async fn query_documents_supports_a_contains_filter() {
         .await
         .expect("the query must succeed");
     assert_eq!(page.items, vec![json!({"name": "Blue Widget"})]);
+}
+
+/// Seed `collection` with one document per `(id, body)` pair.
+async fn seed_documents(
+    client: &rociadb_sdk::RociaDbClient,
+    collection: &str,
+    documents: &[(&str, Value)],
+) {
+    for (id, body) in documents {
+        client
+            .put_document(TENANT, collection, id, body, DocumentWriteOptions::new())
+            .await
+            .expect("seeding must succeed");
+    }
+}
+
+#[tokio::test]
+async fn comparisons_match_only_values_of_their_type() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_documents(
+        &client,
+        "mixed",
+        &[
+            ("number", json!({"n": 5})),
+            ("string", json!({"n": "9"})),
+            ("missing", json!({"other": 1})),
+            ("null", json!({"n": null})),
+        ],
+    )
+    .await;
+
+    let filters = [DocumentQueryFilter::new(
+        "n",
+        DocumentQueryOperator::Gt,
+        vec![json!(3)],
+    )];
+    let page = client
+        .query_documents::<Value>(TENANT, "mixed", &filters, &[], None, None)
+        .await
+        .expect("the comparison must succeed");
+    assert_eq!(
+        page.items,
+        vec![json!({"n": 5})],
+        "a numeric bound must match numbers only — never the string \"9\", a null, \
+         or a document without the field"
+    );
+    assert_eq!(page.total_count, 1);
+    assert_eq!(
+        server.calls_for("QueryDoc")[0].field("filters")[0]["operator"],
+        json!(4),
+        "Gt must reach the wire as QUERY_OPERATOR_GT"
+    );
+}
+
+#[tokio::test]
+async fn two_comparisons_on_one_field_select_an_interval() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_documents(
+        &client,
+        "events",
+        &[
+            ("before", json!({"at": "2026-12-05T23:59:59Z"})),
+            ("first", json!({"at": "2026-12-06T00:00:00Z"})),
+            ("noon", json!({"at": "2026-12-06T12:00:00Z"})),
+            ("next-day", json!({"at": "2026-12-07T00:00:00Z"})),
+        ],
+    )
+    .await;
+
+    let filters = [
+        DocumentQueryFilter::new("at", DocumentQueryOperator::Gte, vec![json!("2026-12-06")]),
+        DocumentQueryFilter::new("at", DocumentQueryOperator::Lt, vec![json!("2026-12-07")]),
+    ];
+    let sort = [DocumentQuerySort::new(
+        "at",
+        DocumentQuerySortDirection::Asc,
+    )];
+    let page = client
+        .query_documents::<Value>(TENANT, "events", &filters, &sort, None, None)
+        .await
+        .expect("the interval query must succeed");
+    assert_eq!(
+        page.items,
+        vec![
+            json!({"at": "2026-12-06T00:00:00Z"}),
+            json!({"at": "2026-12-06T12:00:00Z"}),
+        ],
+        "a string bound compares byte by byte, so ISO dates select one day"
+    );
+}
+
+#[tokio::test]
+async fn comparisons_against_rocia_db_1_0_are_invalid_argument() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    seed_documents(&client, "mixed", &[("number", json!({"n": 5}))]).await;
+
+    for operator in [
+        DocumentQueryOperator::Gt,
+        DocumentQueryOperator::Gte,
+        DocumentQueryOperator::Lt,
+        DocumentQueryOperator::Lte,
+    ] {
+        let filters = [DocumentQueryFilter::new("n", operator, vec![json!(3)])];
+        let error = client
+            .query_documents::<Value>(TENANT, "mixed", &filters, &[], None, None)
+            .await
+            .expect_err("a 1.0 server does not know the comparison operators");
+        assert_eq!(
+            error.code(),
+            Some(Code::InvalidArgument),
+            "{operator:?}: got: {error}"
+        );
+    }
 }
 
 #[tokio::test]

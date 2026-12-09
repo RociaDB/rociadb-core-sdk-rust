@@ -46,6 +46,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   succeeds, like `delete_edge`. The default idempotency key is
   `delete_node:<uuid>`. A server older than rocia-db 1.1.0 does not have the RPC
   and answers `UNIMPLEMENTED`. See *Deleting a node* in `docs/graph.md`.
+- **Range comparisons in `query_documents`:** `DocumentQueryOperator::Gt`,
+  `Gte`, `Lt` and `Lte`, for the `QUERY_OPERATOR_GT` … `_LTE` values of the
+  1.1.0 contract. Each takes one bound, a number or a string, and keeps only
+  values of that type — `Gt 3` never matches the string `"9"` — with strings
+  compared byte by byte, so two of them on an ISO 8601 date select an interval.
+  While a server upgraded from a release without the range index is still
+  filling it, a query whose only indexable filters are comparisons is
+  `UNAVAILABLE` with reason `range_index_building`. A server older than
+  rocia-db 1.1.0 refuses the comparisons with `INVALID_ARGUMENT`. The enum is
+  `#[non_exhaustive]`, so a `match` on it already has a wildcard arm. See
+  *Comparisons* in `docs/documents.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not

@@ -158,6 +158,36 @@ impl DocumentWriteOptions {
 }
 
 /// Supported document query operators exposed by the SDK.
+///
+/// # Comparisons
+///
+/// [`Gt`](Self::Gt), [`Gte`](Self::Gte), [`Lt`](Self::Lt) and
+/// [`Lte`](Self::Lte) take a single bound, a JSON number or string, and
+/// **keep only values of the bound's type**: `Gt 3` matches the numbers above
+/// 3 — `5` as well as `5.0` — and never the string `"9"`, a `null`, or a
+/// document without the field. A string bound compares byte by byte, which
+/// orders ISO 8601 dates written in one format: `Gte "2026-12-06"` with
+/// `Lt "2026-12-07"` selects what was stamped on 6 December, UTC. A `null`,
+/// boolean, array or object bound is refused with `INVALID_ARGUMENT`; the SDK
+/// sends the bound as given and leaves that check to the server.
+///
+/// Several comparisons on one field narrow to a single range of the server's
+/// range index, so a pair of them costs one index read. A comparison on `id`
+/// only narrows what another filter selected: on its own it is refused with
+/// `INVALID_ARGUMENT`, like a [`Contains`](Self::Contains) term too short to
+/// index.
+///
+/// **After an upgrade from a release without the range index**, the server
+/// fills that index for the documents written before it, in the background.
+/// Until it has finished, a query whose only indexable filters are
+/// comparisons is refused with `UNAVAILABLE`, reason `range_index_building`
+/// ([`RociaDbError::reason`](crate::RociaDbError::reason)): retry later, or add
+/// an [`Eq`](Self::Eq), [`In`](Self::In) or [`Contains`](Self::Contains)
+/// filter, whose candidates the comparison then narrows. A fresh install
+/// waits for nothing.
+///
+/// The comparisons need **rocia-db 1.1.0** or later: an older server does not
+/// know them and refuses the query with `INVALID_ARGUMENT`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentQueryOperator {
@@ -172,6 +202,18 @@ pub enum DocumentQueryOperator {
     /// short term with an [`Eq`](Self::Eq) or [`In`](Self::In) filter on
     /// another field.
     Contains,
+    /// The field is greater than the single bound given, a number or a
+    /// string; see [Comparisons](Self#comparisons).
+    Gt,
+    /// The field is greater than or equal to the single bound given; see
+    /// [Comparisons](Self#comparisons).
+    Gte,
+    /// The field is less than the single bound given; see
+    /// [Comparisons](Self#comparisons).
+    Lt,
+    /// The field is less than or equal to the single bound given; see
+    /// [Comparisons](Self#comparisons).
+    Lte,
 }
 
 impl DocumentQueryOperator {
@@ -180,6 +222,10 @@ impl DocumentQueryOperator {
             Self::Eq => QueryOperator::Eq as i32,
             Self::In => QueryOperator::In as i32,
             Self::Contains => QueryOperator::Contains as i32,
+            Self::Gt => QueryOperator::Gt as i32,
+            Self::Gte => QueryOperator::Gte as i32,
+            Self::Lt => QueryOperator::Lt as i32,
+            Self::Lte => QueryOperator::Lte as i32,
         }
     }
 }
@@ -216,14 +262,17 @@ pub struct DocumentQueryFilter {
     /// How many the server expects depends on `operator`:
     /// [`Eq`](DocumentQueryOperator::Eq) and
     /// [`Contains`](DocumentQueryOperator::Contains) take one,
-    /// [`In`](DocumentQueryOperator::In) takes the set to match.
+    /// [`In`](DocumentQueryOperator::In) takes the set to match, and the four
+    /// [comparisons](DocumentQueryOperator#comparisons) take one bound, a
+    /// number or a string.
     pub values: Vec<Value>,
 }
 
 impl DocumentQueryFilter {
     /// Build a filter on `field`, comparing it against `values` with
     /// `operator`. How many values an operator expects is the server's
-    /// contract, not the SDK's: `Eq` takes one, `In` takes the set to match.
+    /// contract, not the SDK's: `Eq` takes one, `In` takes the set to match, a
+    /// comparison takes one bound.
     pub fn new(
         field: impl Into<String>,
         operator: DocumentQueryOperator,
@@ -969,6 +1018,17 @@ mod tests {
             DocumentQueryOperator::Contains.as_proto(),
             QueryOperator::Contains as i32
         );
+    }
+
+    #[test]
+    fn comparison_operators_map_to_the_proto_values() {
+        // The wire values the 1.1.0 contract fixes, written out rather than
+        // read back from the generated enum: a renumbered proto would
+        // otherwise pass unnoticed.
+        assert_eq!(DocumentQueryOperator::Gt.as_proto(), 4);
+        assert_eq!(DocumentQueryOperator::Gte.as_proto(), 5);
+        assert_eq!(DocumentQueryOperator::Lt.as_proto(), 6);
+        assert_eq!(DocumentQueryOperator::Lte.as_proto(), 7);
     }
 
     #[test]
