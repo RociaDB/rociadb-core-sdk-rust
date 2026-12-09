@@ -85,6 +85,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports for it, the one `with_if_version` takes. The version fingerprints the
   stored content; it is `None` from a server older than rocia-db 1.1.0. Same
   RPC and same errors as `get_document` / `get_node`, which are unchanged.
+- **Batches of documents: `batch_get_documents` and `batch_put_documents`**,
+  for the `BatchGetDoc` and `BatchPutDoc` RPCs of the 1.1.0 contract.
+  `batch_put_documents(tenant_id, Vec<DocumentInput>, WriteOptions)` writes
+  several documents, across collections, **all or nothing**: one refusal —
+  each `DocumentInput` may carry its own `with_if_version` / `with_if_absent` —
+  refuses the batch, with the code and reason that document alone would have
+  had and a message naming it as `docs[i]`. Its one `request_id` covers the
+  ordered list of documents; the default is `batch_put_documents:<uuid>`.
+  `batch_get_documents::<T>(tenant_id, &[DocumentRef])` reads them on one state
+  of the storage and returns a `DocumentBatch<T>`: the `BatchDocument<T>`s found,
+  each with its `version`, and the `DocumentRef`s `missing`, each in request
+  order; a missing document is not an error. An empty batch, or an empty
+  `if_version` (named `documents[i]`), is a `RociaDbError::Validation` before
+  any call; the server's own limits (100 documents, 8 MiB by default) are its to
+  enforce. A server older than rocia-db 1.1.0 answers `UNIMPLEMENTED`. See
+  *Batches of documents* in `docs/documents.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not

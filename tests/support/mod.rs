@@ -842,6 +842,56 @@ impl<'a> From<&'a pb::put_doc_request::Condition> for WriteCondition<'a> {
     }
 }
 
+impl<'a> From<&'a pb::batch_put_doc_item::Condition> for WriteCondition<'a> {
+    fn from(condition: &'a pb::batch_put_doc_item::Condition) -> Self {
+        match condition {
+            pb::batch_put_doc_item::Condition::IfVersion(version) => Self::IfVersion(version),
+            pb::batch_put_doc_item::Condition::IfAbsent(absent) => Self::IfAbsent(*absent),
+        }
+    }
+}
+
+/// The real server's default `limits.max_batch_docs`: the most documents a
+/// `BatchGetDoc` or `BatchPutDoc` may name.
+const MAX_BATCH_DOCS: usize = 100;
+
+/// Prefix a refusal with the rank of the batch document it concerns, as the
+/// server does, keeping the code and the `reason` that document's own `PutDoc`
+/// would have had.
+fn for_batch_item(status: Status, index: usize) -> Status {
+    let mut prefixed = Status::new(
+        status.code(),
+        format!("docs[{index}]: {}", status.message()),
+    );
+    *prefixed.metadata_mut() = status.metadata().clone();
+    prefixed
+}
+
+/// The checks the server makes on a batch's list of documents before reading
+/// or writing any: not empty, not over the ceiling, no document named twice.
+fn validate_batch<'a>(
+    docs: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Status> {
+    if docs.len() == 0 {
+        return Err(invalid_argument("docs must not be empty"));
+    }
+    if docs.len() > MAX_BATCH_DOCS {
+        return Err(invalid_argument(format!(
+            "docs holds {} documents, over limits.max_batch_docs ({MAX_BATCH_DOCS})",
+            docs.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, doc) in docs.enumerate() {
+        if !seen.insert(doc) {
+            return Err(invalid_argument(format!(
+                "docs[{index}]: names a document already in the batch"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<'a> From<&'a pb::put_node_request::Condition> for WriteCondition<'a> {
     fn from(condition: &'a pb::put_node_request::Condition) -> Self {
         match condition {
@@ -1466,7 +1516,34 @@ impl DocumentService for FakeService {
         request: Request<pb::BatchGetDocRequest>,
     ) -> Result<Response<pb::BatchGetDocResponse>, Status> {
         self.enter_unary("BatchGetDoc", &request).await?;
-        Err(Status::unimplemented("BatchGetDoc"))
+        let request = request.into_inner();
+        let state = self.lock();
+        if state.rocia_db_1_0 {
+            return Err(Status::unimplemented("BatchGetDoc"));
+        }
+        validate_batch(
+            request
+                .docs
+                .iter()
+                .map(|doc| (doc.collection.as_str(), doc.id.as_str())),
+        )?;
+        let mut response = pb::BatchGetDocResponse::default();
+        for doc in request.docs {
+            let stored = state
+                .documents
+                .get(&(request.tenant_id.clone(), doc.collection.clone()))
+                .and_then(|collection| collection.get(&doc.id));
+            match stored {
+                Some(json) => response.documents.push(pb::BatchDocument {
+                    collection: doc.collection,
+                    id: doc.id,
+                    version: content_version(json),
+                    json: json.clone(),
+                }),
+                None => response.missing.push(doc),
+            }
+        }
+        Ok(Response::new(response))
     }
 
     async fn batch_put_doc(
@@ -1474,7 +1551,59 @@ impl DocumentService for FakeService {
         request: Request<pb::BatchPutDocRequest>,
     ) -> Result<Response<()>, Status> {
         self.enter_unary("BatchPutDoc", &request).await?;
-        Err(Status::unimplemented("BatchPutDoc"))
+        let request = request.into_inner();
+        // The target is the ordered list of documents: the same list under the
+        // same key is a replay, another list under it is a new write.
+        let target = request
+            .docs
+            .iter()
+            .map(|doc| format!("{}/{}", doc.collection, doc.id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let marker = request_marker(
+            &request.request_id,
+            "BatchPutDoc",
+            (&request.tenant_id, &target, ""),
+        );
+        let mut state = self.lock();
+        if state.rocia_db_1_0 {
+            return Err(Status::unimplemented("BatchPutDoc"));
+        }
+        validate_batch(
+            request
+                .docs
+                .iter()
+                .map(|doc| (doc.collection.as_str(), doc.id.as_str())),
+        )?;
+        if state.absorbs_replay(&marker) {
+            return Ok(Response::new(()));
+        }
+        // All or nothing: every document is judged before any is written, and
+        // a refusal writes nothing and keeps no marker.
+        for (index, doc) in request.docs.iter().enumerate() {
+            if doc.json.is_empty() {
+                return Err(for_batch_item(
+                    invalid_argument("json must not be empty"),
+                    index,
+                ));
+            }
+            let stored = state
+                .documents
+                .get(&(request.tenant_id.clone(), doc.collection.clone()))
+                .and_then(|collection| collection.get(&doc.id));
+            judge_condition(doc.condition.as_ref().map(Into::into), stored)
+                .map_err(|status| for_batch_item(status, index))?;
+        }
+        state.register(&request.tenant_id);
+        for doc in request.docs {
+            state
+                .documents
+                .entry((request.tenant_id.clone(), doc.collection))
+                .or_default()
+                .insert(doc.id, doc.json);
+        }
+        state.mark_applied(marker);
+        Ok(Response::new(()))
     }
 }
 

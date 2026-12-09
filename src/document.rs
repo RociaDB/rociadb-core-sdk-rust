@@ -9,13 +9,14 @@
 //! on [`RociaDbClient`].
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
-    DeleteDocRequest, FindByFieldRequest, GetDocRequest, GetDocResponse, ListCollectionsRequest,
+    BatchGetDocRequest, BatchGetDocResponse, BatchPutDocItem, BatchPutDocRequest, DeleteDocRequest,
+    DocRef, FindByFieldRequest, GetDocRequest, GetDocResponse, ListCollectionsRequest,
     ListDocRequest, PageResponse, PutDocRequest, PutNodeRequest, QueryDocRequest, QueryFilter,
-    QueryOperator, QuerySort, SortDirection, put_doc_request,
+    QueryOperator, QuerySort, SortDirection, batch_put_doc_item, put_doc_request,
 };
 use crate::{
-    CollectionInfo, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, Versioned, WriteCondition,
-    WriteOptions, non_empty, page_request,
+    CollectionInfo, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, RociaDbError, Versioned,
+    WriteCondition, WriteOptions, non_empty, page_request,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -338,6 +339,209 @@ impl DocumentQuerySort {
             direction,
         }
     }
+}
+
+/// Names one document of a tenant: its collection and its id. Taken by
+/// [`RociaDbClient::batch_get_documents`], and returned in
+/// [`DocumentBatch::missing`] for each document that read did not find.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DocumentRef {
+    /// Collection the document lives in.
+    pub collection: String,
+    /// Id of the document within `collection`.
+    pub id: String,
+}
+
+impl DocumentRef {
+    /// Name the document `id` of `collection`.
+    pub fn new(collection: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            collection: collection.into(),
+            id: id.into(),
+        }
+    }
+}
+
+/// One document to write with [`RociaDbClient::batch_put_documents`]: where it
+/// goes, its complete body, and optionally the condition it is written under.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentInput {
+    /// Collection to write the document in. A batch may span several.
+    pub collection: String,
+    /// Id of the document within `collection`.
+    pub id: String,
+    /// The document's complete body, which replaces whatever is stored, as
+    /// with [`RociaDbClient::put_document`]. The server requires a JSON
+    /// object.
+    pub value: Value,
+    /// Condition this document is written under, judged document by
+    /// document; one refusal refuses the whole batch. `None` replaces
+    /// whatever is stored.
+    pub condition: Option<WriteCondition>,
+}
+
+impl DocumentInput {
+    /// Write `value` as the document `id` of `collection`, unconditionally.
+    pub fn new(collection: impl Into<String>, id: impl Into<String>, value: Value) -> Self {
+        Self {
+            collection: collection.into(),
+            id: id.into(),
+            value,
+            condition: None,
+        }
+    }
+
+    /// Write this document only if the stored one still has `version` — the
+    /// one [`RociaDbClient::get_document_versioned`] or
+    /// [`RociaDbClient::batch_get_documents`] returned. Otherwise the whole
+    /// batch is refused with
+    /// [`is_version_mismatch`](crate::RociaDbError::is_version_mismatch). See
+    /// [`WriteCondition::IfVersion`]; replaces
+    /// [`with_if_absent`](Self::with_if_absent) if both are called.
+    pub fn with_if_version(mut self, version: impl Into<String>) -> Self {
+        self.condition = Some(WriteCondition::IfVersion(version.into()));
+        self
+    }
+
+    /// Write this document only if none is stored under its id. Otherwise the
+    /// whole batch is refused with
+    /// [`is_already_exists`](crate::RociaDbError::is_already_exists). See
+    /// [`WriteCondition::IfAbsent`]; replaces
+    /// [`with_if_version`](Self::with_if_version) if both are called.
+    pub fn with_if_absent(mut self) -> Self {
+        self.condition = Some(WriteCondition::IfAbsent);
+        self
+    }
+}
+
+/// One document [`RociaDbClient::batch_get_documents`] found.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchDocument<T> {
+    /// Collection the document lives in, as asked for.
+    pub collection: String,
+    /// Id of the document within `collection`, as asked for.
+    pub id: String,
+    /// The document, decoded into `T`.
+    pub value: T,
+    /// The document's version, as [`RociaDbClient::get_document_versioned`]
+    /// would report it: what [`DocumentInput::with_if_version`] and
+    /// [`DocumentWriteOptions::with_if_version`] take.
+    pub version: Option<String>,
+}
+
+/// What [`RociaDbClient::batch_get_documents`] returns: every document asked
+/// for is in exactly one of the two lists, each in the order of the request.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentBatch<T> {
+    /// The documents found, in the order they were asked for.
+    pub documents: Vec<BatchDocument<T>>,
+    /// The documents not found, in the order they were asked for. An absent
+    /// document is not an error.
+    pub missing: Vec<DocumentRef>,
+}
+
+/// Build the `BatchGetDoc` request, refusing an empty batch before any call:
+/// the server would refuse it too, after a round trip.
+fn build_batch_get_doc_request(
+    tenant_id: &str,
+    documents: &[DocumentRef],
+) -> Result<BatchGetDocRequest> {
+    if documents.is_empty() {
+        return Err(RociaDbError::validation(
+            "a batch read needs at least one document",
+        ));
+    }
+    Ok(BatchGetDocRequest {
+        tenant_id: tenant_id.to_string(),
+        docs: documents
+            .iter()
+            .map(|document| DocRef {
+                collection: document.collection.clone(),
+                id: document.id.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// Build the `BatchPutDoc` request: every item in the caller's order, each
+/// value encoded and each condition converted, before anything is sent. An
+/// empty batch, or an empty `if_version` (named `documents[i]`), is a
+/// validation error. `request_id` defaults to `batch_put_documents:<uuid>`.
+fn build_batch_put_doc_request(
+    tenant_id: &str,
+    documents: Vec<DocumentInput>,
+    request_id: Option<String>,
+) -> Result<BatchPutDocRequest> {
+    if documents.is_empty() {
+        return Err(RociaDbError::validation(
+            "a batch write needs at least one document",
+        ));
+    }
+    let docs = documents
+        .into_iter()
+        .enumerate()
+        .map(|(index, document)| {
+            let condition = document
+                .condition
+                .map(|condition| {
+                    condition.into_wire(
+                        &format!("documents[{index}].if_version"),
+                        batch_put_doc_item::Condition::IfVersion,
+                        batch_put_doc_item::Condition::IfAbsent,
+                    )
+                })
+                .transpose()?;
+            let json = serde_json::to_vec(&document.value).encode_context("document json")?;
+            Ok(BatchPutDocItem {
+                collection: document.collection,
+                id: document.id,
+                json,
+                condition,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(BatchPutDocRequest {
+        tenant_id: tenant_id.to_string(),
+        docs,
+        request_id: request_id.unwrap_or_else(|| format!("batch_put_documents:{}", Uuid::new_v4())),
+    })
+}
+
+/// Decode a `BatchGetDoc` response into `T`, failing on the first document
+/// that does not decode and naming its position among the documents found.
+fn decode_document_batch<T: DeserializeOwned>(
+    response: BatchGetDocResponse,
+) -> std::result::Result<DocumentBatch<T>, serde_json::Error> {
+    let documents = response
+        .documents
+        .into_iter()
+        .enumerate()
+        .map(|(index, document)| {
+            let value = serde_json::from_slice::<T>(&document.json).map_err(|error| {
+                <serde_json::Error as serde::de::Error>::custom(format!(
+                    "documents[{index}]: {error}"
+                ))
+            })?;
+            Ok(BatchDocument {
+                collection: document.collection,
+                id: document.id,
+                value,
+                version: non_empty(document.version),
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, serde_json::Error>>()?;
+    Ok(DocumentBatch {
+        documents,
+        missing: response
+            .missing
+            .into_iter()
+            .map(|missing| DocumentRef::new(missing.collection, missing.id))
+            .collect(),
+    })
 }
 
 /// Default idempotency key for the `PutDoc` write issued by
@@ -687,6 +891,120 @@ impl RociaDbClient {
         .await
     }
 
+    /// Read several documents of one tenant in one call, from one or several
+    /// collections (`BatchGetDoc`).
+    ///
+    /// Every document asked for comes back in exactly one of
+    /// [`DocumentBatch::documents`] and [`DocumentBatch::missing`], each in the
+    /// order of `documents`. **An absent document is not an error**: the call
+    /// succeeds however many are missing. Each found document carries the
+    /// version [`get_document_versioned`](Self::get_document_versioned) would
+    /// report, ready for a [`DocumentInput::with_if_version`].
+    ///
+    /// All of them are read **on one state of the storage**: no write is seen
+    /// half done, and the documents a [`batch_put_documents`](Self::batch_put_documents)
+    /// wrote together come back together or not at all. For that reason the
+    /// server's document cache is neither read nor filled: every batch goes to
+    /// storage.
+    ///
+    /// An empty `documents` is a [`RociaDbError::Validation`], raised before
+    /// any call. The server refuses with `INVALID_ARGUMENT` a batch over its
+    /// `limits.max_batch_docs` (100 by default), an invalid collection or id —
+    /// the message names `docs[i].collection` or `docs[i].id` — and a document
+    /// named twice, whose second occurrence the message names as `docs[i]`. A
+    /// document that does not decode into `T` fails the whole call with
+    /// [`RociaDbError::Decode`], naming its position among the documents found.
+    ///
+    /// **The response holds every document found**, so it can reach a hundred
+    /// times the size of one document: past 4 MiB, raise
+    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size).
+    /// On the server's TiKV backend, a batch whose documents add up to more
+    /// than 4 MiB can fail with `INTERNAL`.
+    ///
+    /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and
+    /// answers `UNIMPLEMENTED`.
+    pub async fn batch_get_documents<T: DeserializeOwned>(
+        &self,
+        tenant_id: &str,
+        documents: &[DocumentRef],
+    ) -> Result<DocumentBatch<T>> {
+        let request = build_batch_get_doc_request(tenant_id, documents)?;
+        debug!(
+            tenant_id = tenant_id,
+            document_count = documents.len(),
+            "loading documents batch"
+        );
+        let response = self
+            .unary("failed to load documents batch", request, |request| {
+                let mut upstream = self.upstream_document.clone();
+                async move { upstream.batch_get_doc(request).await }
+            })
+            .await?;
+        decode_document_batch(response).decode_context("batch documents")
+    }
+
+    /// Write several documents of one tenant **all or nothing**, in one call
+    /// (`BatchPutDoc`).
+    ///
+    /// Each document follows the rules of a
+    /// [`put_document`](Self::put_document) — a complete replacement, indexes
+    /// recomputed, an optional [`WriteCondition`] — but the batch is written in
+    /// one transaction: either every document is written, or none is. **One
+    /// refusal refuses the whole batch** — a condition that fails, an invalid
+    /// JSON body, the storage quota — and the server's message names the
+    /// document by its rank, as in `docs[3]: if_version does not match the
+    /// stored version: …`, with the code and reason that document's
+    /// `put_document` alone would have had (`FAILED_PRECONDITION` /
+    /// `version_mismatch`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`…). Fix that
+    /// document, or drop it, and send the batch again. A reader never sees the
+    /// batch half written through [`batch_get_documents`](Self::batch_get_documents);
+    /// two separate [`get_document`](Self::get_document) calls are two reads,
+    /// and can fall on either side of it.
+    ///
+    /// Unlike [`put_nodes`](crate::RociaDbClient::put_nodes) and
+    /// [`add_edges`](crate::RociaDbClient::add_edges), which send one call per
+    /// item, this is one RPC, so it is atomic, and it binds no graph node.
+    ///
+    /// **The one `request_id` covers the batch**, and its target is the ordered
+    /// list of documents: the same list sent again under the same key is
+    /// absorbed as a replay, while the same key over another list writes. A
+    /// refused batch does not use up its key. See the [idempotency key
+    /// defaults](WriteOptions#idempotency-key-defaults) for the key used when
+    /// [`WriteOptions::request_id`] is unset.
+    ///
+    /// An empty `documents`, or an empty `if_version` on any of them, is a
+    /// [`RociaDbError::Validation`] raised before any call; the latter names
+    /// the document as `documents[i]`. The server's limits are its own, all
+    /// refused with `INVALID_ARGUMENT` before anything is written: at most
+    /// `limits.max_batch_docs` documents (100 by default), each body at most
+    /// `limits.max_doc_bytes`, all of them together at most
+    /// `limits.max_batch_bytes` (8 MiB by default), and no document named
+    /// twice. The storage quota is judged on the batch as a whole. On the TiKV
+    /// backend, a batch over 4 MiB can fail with `INTERNAL`.
+    ///
+    /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and
+    /// answers `UNIMPLEMENTED`; write the documents one
+    /// [`put_document`](Self::put_document) at a time there.
+    pub async fn batch_put_documents(
+        &self,
+        tenant_id: &str,
+        documents: Vec<DocumentInput>,
+        options: WriteOptions,
+    ) -> Result<()> {
+        let request = build_batch_put_doc_request(tenant_id, documents, options.request_id)?;
+        debug!(
+            tenant_id = tenant_id,
+            document_count = request.docs.len(),
+            "writing documents batch"
+        );
+        self.unary("failed to write documents batch", request, |request| {
+            let mut upstream = self.upstream_document.clone();
+            async move { upstream.batch_put_doc(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Delete one document.
     ///
     /// **Idempotent**: deleting a `document_id` that does not exist
@@ -942,13 +1260,16 @@ fn build_query_filters(filters: &[DocumentQueryFilter]) -> Result<Vec<QueryFilte
 
 #[cfg(test)]
 mod tests {
+    use super::{DocumentInput, build_batch_get_doc_request, build_batch_put_doc_request};
     use super::{
         DocumentPage, DocumentQueryFilter, DocumentQueryOperator, DocumentQuerySort,
         DocumentQuerySortDirection, DocumentWriteOptions, NodeBinding, build_delete_doc_request,
         build_node_binding_request, build_put_doc_request, build_query_filters,
         decode_document_page, default_delete_document_request_id, default_document_request_id,
     };
-    use crate::pb::upstream::v1::{PageResponse, QueryOperator, SortDirection, put_doc_request};
+    use crate::pb::upstream::v1::{
+        PageResponse, QueryOperator, SortDirection, batch_put_doc_item, put_doc_request,
+    };
     use crate::{RociaDbError, WriteCondition};
     use serde_json::json;
 
@@ -979,6 +1300,115 @@ mod tests {
                 .expect("valid")
                 .condition,
             Some(put_doc_request::Condition::IfAbsent(true))
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_is_a_validation_error() {
+        let error = build_batch_get_doc_request("tenant-1", &[])
+            .expect_err("an empty read batch is refused before any call");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        let error = build_batch_put_doc_request("tenant-1", Vec::new(), None)
+            .expect_err("an empty write batch is refused before any call");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_if_version_in_a_batch_names_its_index() {
+        let error = build_batch_put_doc_request(
+            "tenant-1",
+            vec![
+                DocumentInput::new("a", "1", json!({})).with_if_version("v1"),
+                DocumentInput::new("a", "2", json!({})).with_if_version(""),
+            ],
+            None,
+        )
+        .expect_err("an empty version is refused before any call");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("documents[1]"),
+            "the error must name the item, got: {error}"
+        );
+    }
+
+    #[test]
+    fn batch_put_default_request_id_has_the_batch_put_documents_prefix() {
+        let request = build_batch_put_doc_request(
+            "tenant-1",
+            vec![DocumentInput::new("a", "1", json!({}))],
+            None,
+        )
+        .expect("valid");
+        let uuid = request
+            .request_id
+            .strip_prefix("batch_put_documents:")
+            .unwrap_or_else(|| panic!("got {:?}", request.request_id));
+        assert!(
+            uuid::Uuid::parse_str(uuid).is_ok(),
+            "got {:?}",
+            request.request_id
+        );
+        let given = build_batch_put_doc_request(
+            "tenant-1",
+            vec![DocumentInput::new("a", "1", json!({}))],
+            Some("import-42".to_string()),
+        )
+        .expect("valid");
+        assert_eq!(given.request_id, "import-42");
+    }
+
+    #[test]
+    fn batch_put_maps_every_item_in_order() {
+        let request = build_batch_put_doc_request(
+            "tenant-1",
+            vec![
+                DocumentInput::new("users", "u1", json!({"n": 1})).with_if_absent(),
+                DocumentInput::new("orders", "o1", json!({"n": 2})).with_if_version("v1"),
+                DocumentInput::new("users", "u2", json!({"n": 3})),
+            ],
+            None,
+        )
+        .expect("valid");
+        assert_eq!(request.tenant_id, "tenant-1");
+        let items: Vec<(&str, &str, Option<batch_put_doc_item::Condition>)> = request
+            .docs
+            .iter()
+            .map(|item| {
+                (
+                    item.collection.as_str(),
+                    item.id.as_str(),
+                    item.condition.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (
+                    "users",
+                    "u1",
+                    Some(batch_put_doc_item::Condition::IfAbsent(true))
+                ),
+                (
+                    "orders",
+                    "o1",
+                    Some(batch_put_doc_item::Condition::IfVersion("v1".to_string()))
+                ),
+                ("users", "u2", None),
+            ]
+        );
+        assert_eq!(
+            request.docs[1].json,
+            serde_json::to_vec(&json!({"n": 2})).expect("encode")
         );
     }
 

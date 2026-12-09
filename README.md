@@ -169,15 +169,17 @@ such struct is `#[non_exhaustive]`, built with a `new` constructor plus
 chainable `with_*` setters, and exposes its fields for reading:
 
 - `WriteOptions` for a write whose only tunable is its idempotency key:
-  `delete_document`, `put_node`, `delete_node`, `delete_edge`, `delete_file`.
+  `delete_document`, `put_node`, `delete_node`, `delete_edge`, `delete_file`,
+  `batch_put_documents`.
 - `DocumentWriteOptions` for `put_document`, which can also bind a graph
   node (`with_node_binding(NodeBinding::new(label, graph))`) and write under
   a condition (`with_if_version(version)`, `with_if_absent()`).
 - `FileUploadOptions` and `FileStreamUploadOptions` for the two ergonomic
   upload paths.
-- `NodeInput` and `EdgeInput` carry one node or edge to write, by name
-  rather than as a run of same-typed positional arguments; a `NodeInput` can
-  carry a write condition too.
+- `NodeInput`, `EdgeInput` and `DocumentInput` carry one node, edge or
+  batch document to write, by name rather than as a run of same-typed
+  positional arguments; a `NodeInput` or a `DocumentInput` can carry a write
+  condition too.
 - `ShortestPathOptions` for `shortest_path`: waypoints, a label, a hop limit
   and a `PathDirection` — or `PathStep`s, one label and direction per hop.
 

@@ -296,8 +296,9 @@ mod tenant;
 /// SDK's own API changing.
 pub use bytes::Bytes;
 pub use document::{
-    DocumentPage, DocumentQueryFilter, DocumentQueryOperator, DocumentQuerySort,
-    DocumentQuerySortDirection, DocumentWriteOptions, NodeBinding,
+    BatchDocument, DocumentBatch, DocumentInput, DocumentPage, DocumentQueryFilter,
+    DocumentQueryOperator, DocumentQuerySort, DocumentQuerySortDirection, DocumentRef,
+    DocumentWriteOptions, NodeBinding,
 };
 pub use error::{Result, RociaDbError};
 pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
@@ -545,8 +546,9 @@ pub struct Page<T> {
 
 /// Per-call options for a write whose only tunable is its idempotency key:
 /// [`RociaDbClient::delete_document`], [`RociaDbClient::put_node`],
-/// [`RociaDbClient::delete_node`], [`RociaDbClient::delete_edge`] and
-/// [`RociaDbClient::delete_file`].
+/// [`RociaDbClient::delete_node`], [`RociaDbClient::delete_edge`],
+/// [`RociaDbClient::delete_file`] and
+/// [`RociaDbClient::batch_put_documents`].
 ///
 /// A document write takes [`DocumentWriteOptions`] (a graph node binding on
 /// top of the key) and the two ergonomic uploads take
@@ -571,6 +573,7 @@ pub struct Page<T> {
 /// | ---- | ---------------------- |
 /// | [`put_document`](RociaDbClient::put_document) | `put_document:{collection}:<uuid>` |
 /// | [`delete_document`](RociaDbClient::delete_document) | `delete_document:{collection}:<uuid>` |
+/// | [`batch_put_documents`](RociaDbClient::batch_put_documents) | `batch_put_documents:<uuid>` |
 /// | [`put_node`](RociaDbClient::put_node), [`put_nodes`](RociaDbClient::put_nodes) | `put_node:<uuid>` |
 /// | [`delete_node`](RociaDbClient::delete_node) | `delete_node:<uuid>` |
 /// | [`add_edge`](RociaDbClient::add_edge), [`add_edges`](RociaDbClient::add_edges) | `add_edge:<uuid>` |
@@ -1082,6 +1085,9 @@ impl RociaDbBuilder {
     /// - a *page* of documents that adds up past it. A listing returns twenty
     ///   items unless you pass a `limit`, so documents averaging 210 KB are
     ///   already over the ceiling in a default-sized page;
+    /// - a [`batch_get_documents`](RociaDbClient::batch_get_documents) whose
+    ///   documents add up past it — up to a hundred of them at the server's
+    ///   default limit;
     /// - a server whose download chunks are larger than 4 MiB. The wire
     ///   contract makes no promise about that slicing (see
     ///   [`DownloadResponse`]), so a deployment is free to choose it.

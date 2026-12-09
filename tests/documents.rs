@@ -1,6 +1,7 @@
 //! Document RPCs against the in-process server: round trips, the graph node
 //! binding, idempotent deletes, the three paginated reads and the range
-//! comparisons of `query_documents`, and the two things
+//! comparisons of `query_documents`, conditional writes and versioned reads,
+//! the two batch RPCs, and the two things
 //! only the wire can prove — that a caller's `request_id` reaches the server
 //! and that a missing document comes back as `NOT_FOUND` with the server's
 //! `reason`.
@@ -8,8 +9,9 @@
 mod support;
 
 use rociadb_sdk::{
-    DocumentQueryFilter, DocumentQueryOperator, DocumentQuerySort, DocumentQuerySortDirection,
-    DocumentWriteOptions, NodeBinding, RociaDbError, WriteOptions,
+    DocumentInput, DocumentQueryFilter, DocumentQueryOperator, DocumentQuerySort,
+    DocumentQuerySortDirection, DocumentRef, DocumentWriteOptions, NodeBinding, RociaDbError,
+    WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1155,4 +1157,256 @@ async fn versions_are_none_and_conditions_ignored_against_rocia_db_1_0() {
         .await
         .expect("the read itself works on 1.0");
     assert_eq!(node.version, None);
+}
+
+#[tokio::test]
+async fn batch_get_returns_found_and_missing_in_request_order() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_documents(
+        &client,
+        "users",
+        &[
+            ("u1", json!({"name": "ada"})),
+            ("u2", json!({"name": "bob"})),
+        ],
+    )
+    .await;
+    seed_documents(&client, "orders", &[("o1", json!({"total": 3}))]).await;
+
+    let batch = client
+        .batch_get_documents::<Value>(
+            TENANT,
+            &[
+                DocumentRef::new("users", "u2"),
+                DocumentRef::new("orders", "missing"),
+                DocumentRef::new("orders", "o1"),
+                DocumentRef::new("users", "u1"),
+                DocumentRef::new("users", "gone"),
+            ],
+        )
+        .await
+        .expect("a batch with absent documents still succeeds");
+    let found: Vec<(&str, &str, &Value)> = batch
+        .documents
+        .iter()
+        .map(|document| {
+            (
+                document.collection.as_str(),
+                document.id.as_str(),
+                &document.value,
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("users", "u2", &json!({"name": "bob"})),
+            ("orders", "o1", &json!({"total": 3})),
+            ("users", "u1", &json!({"name": "ada"})),
+        ],
+        "found documents come back in the order they were asked for"
+    );
+    assert_eq!(
+        batch.missing,
+        vec![
+            DocumentRef::new("orders", "missing"),
+            DocumentRef::new("users", "gone"),
+        ]
+    );
+    assert!(
+        batch
+            .documents
+            .iter()
+            .all(|document| document.version.is_some()),
+        "a 1.1 server reports each document's version"
+    );
+}
+
+#[tokio::test]
+async fn batch_put_is_all_or_nothing() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_documents(&client, "users", &[("taken", json!({"name": "first"}))]).await;
+
+    let error = client
+        .batch_put_documents(
+            TENANT,
+            vec![
+                DocumentInput::new("users", "new", json!({"name": "new"})),
+                DocumentInput::new("users", "taken", json!({"name": "second"})).with_if_absent(),
+            ],
+            WriteOptions::new(),
+        )
+        .await
+        .expect_err("the second document's condition fails");
+    assert!(error.is_already_exists(), "got: {error}");
+    assert!(
+        error.to_string().contains("docs[1]"),
+        "the server names the refused document by its rank, got: {error}"
+    );
+
+    let new = client
+        .get_document::<Value>(TENANT, "users", "new")
+        .await
+        .expect_err("the first document of a refused batch is not written either");
+    assert!(new.is_not_found(), "got: {new}");
+    let taken: Value = client
+        .get_document(TENANT, "users", "taken")
+        .await
+        .expect("the read must succeed");
+    assert_eq!(taken, json!({"name": "first"}));
+
+    client
+        .batch_put_documents(
+            TENANT,
+            vec![
+                DocumentInput::new("users", "new", json!({"name": "new"})),
+                DocumentInput::new("orders", "o1", json!({"total": 1})),
+            ],
+            WriteOptions::new(),
+        )
+        .await
+        .expect("a batch whose every document passes is written");
+    let batch = client
+        .batch_get_documents::<Value>(
+            TENANT,
+            &[
+                DocumentRef::new("users", "new"),
+                DocumentRef::new("orders", "o1"),
+            ],
+        )
+        .await
+        .expect("the read must succeed");
+    assert_eq!(batch.documents.len(), 2);
+    assert!(batch.missing.is_empty());
+}
+
+#[tokio::test]
+async fn batch_put_replay_with_the_same_request_id_and_list_is_absorbed() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let batch = || {
+        vec![
+            DocumentInput::new("users", "u1", json!({"name": "ada"})).with_if_absent(),
+            DocumentInput::new("users", "u2", json!({"name": "bob"})).with_if_absent(),
+        ]
+    };
+    let options = WriteOptions::new().with_request_id("import-1");
+    client
+        .batch_put_documents(TENANT, batch(), options.clone())
+        .await
+        .expect("the first attempt lands");
+    client
+        .batch_put_documents(TENANT, batch(), options.clone())
+        .await
+        .expect("the same list under the same key is absorbed, conditions and all");
+
+    let error = client
+        .batch_put_documents(
+            TENANT,
+            vec![DocumentInput::new("users", "u1", json!({"name": "eve"})).with_if_absent()],
+            options,
+        )
+        .await
+        .expect_err("the same key over another list of documents is a new write, judged anew");
+    assert!(error.is_already_exists(), "got: {error}");
+
+    let calls = server.calls_for("BatchPutDoc");
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.request_id.as_deref() == Some("import-1"))
+    );
+}
+
+#[tokio::test]
+async fn batch_get_versions_feed_if_version() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_documents(
+        &client,
+        "accounts",
+        &[("a", json!({"balance": 1})), ("b", json!({"balance": 2}))],
+    )
+    .await;
+
+    let read = client
+        .batch_get_documents::<Value>(
+            TENANT,
+            &[
+                DocumentRef::new("accounts", "a"),
+                DocumentRef::new("accounts", "b"),
+            ],
+        )
+        .await
+        .expect("the read must succeed");
+    let writes: Vec<DocumentInput> = read
+        .documents
+        .iter()
+        .map(|document| {
+            DocumentInput::new(
+                document.collection.clone(),
+                document.id.clone(),
+                json!({"balance": 0}),
+            )
+            .with_if_version(document.version.clone().expect("a 1.1 server reports it"))
+        })
+        .collect();
+    client
+        .batch_put_documents(TENANT, writes.clone(), WriteOptions::new())
+        .await
+        .expect("the versions read are still current");
+    let error = client
+        .batch_put_documents(TENANT, writes, WriteOptions::new())
+        .await
+        .expect_err("they are stale now");
+    assert!(error.is_version_mismatch(), "got: {error}");
+    assert!(error.to_string().contains("docs[0]"), "got: {error}");
+}
+
+#[tokio::test]
+async fn an_empty_batch_is_refused_before_any_call() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let error = client
+        .batch_get_documents::<Value>(TENANT, &[])
+        .await
+        .expect_err("an empty batch reads nothing");
+    assert!(
+        matches!(error, RociaDbError::Validation(_)),
+        "got: {error:?}"
+    );
+    let error = client
+        .batch_put_documents(TENANT, Vec::new(), WriteOptions::new())
+        .await
+        .expect_err("an empty batch writes nothing");
+    assert!(
+        matches!(error, RociaDbError::Validation(_)),
+        "got: {error:?}"
+    );
+    assert!(server.calls_for("BatchGetDoc").is_empty());
+    assert!(server.calls_for("BatchPutDoc").is_empty());
+}
+
+#[tokio::test]
+async fn batch_rpcs_against_rocia_db_1_0_are_unimplemented() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    let error = client
+        .batch_get_documents::<Value>(TENANT, &[DocumentRef::new("users", "u1")])
+        .await
+        .expect_err("a 1.0 server has no BatchGetDoc");
+    assert_eq!(error.code(), Some(Code::Unimplemented), "got: {error}");
+    let error = client
+        .batch_put_documents(
+            TENANT,
+            vec![DocumentInput::new("users", "u1", json!({}))],
+            WriteOptions::new(),
+        )
+        .await
+        .expect_err("a 1.0 server has no BatchPutDoc");
+    assert_eq!(error.code(), Some(Code::Unimplemented), "got: {error}");
 }

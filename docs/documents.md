@@ -132,6 +132,80 @@ document first when you need to know whether it was there.
 An unknown `document_id` on `get_document` is `NOT_FOUND` — see
 [errors and retries](errors-and-retries.md).
 
+## Batches of documents
+
+```rust,no_run
+use rociadb_sdk::{DocumentInput, DocumentRef, WriteOptions};
+use serde_json::{Value, json};
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+// All or nothing: both documents are written, or neither is.
+client
+    .batch_put_documents(
+        "tenant-1",
+        vec![
+            DocumentInput::new("orders", "o-1", json!({"total": 30})).with_if_absent(),
+            DocumentInput::new("customers", "c-9", json!({"orders": 4})),
+        ],
+        WriteOptions::new().with_request_id("checkout-o-1"),
+    )
+    .await?;
+
+// One read, one state of the storage: never half of a batch.
+let batch = client
+    .batch_get_documents::<Value>(
+        "tenant-1",
+        &[DocumentRef::new("orders", "o-1"), DocumentRef::new("customers", "c-9")],
+    )
+    .await?;
+for document in &batch.documents {
+    println!("{}/{}: {}", document.collection, document.id, document.value);
+}
+for missing in &batch.missing {
+    println!("{}/{} is not there", missing.collection, missing.id);
+}
+# Ok(())
+# }
+```
+
+`batch_put_documents` writes several documents of one tenant, across
+collections, in **one transaction**. Each follows the rules of a
+`put_document` — complete replacement, an optional condition — but **one
+refusal refuses the whole batch**: a condition that fails, an invalid body, the
+storage quota. The server's message names the document by its rank
+(`docs[3]: …`) with the code and reason that document alone would have had, so
+`is_version_mismatch()` and `is_already_exists()` work as for a single write.
+Fix or drop that document and send the batch again. It binds no graph node,
+and it is one RPC — unlike `put_nodes` and `add_edges`, which send one call per
+item and are not atomic.
+
+The batch's one `request_id` covers the **ordered list of documents**: the
+same list under the same key is a replay and is absorbed, the same key over
+another list writes. A refused batch does not use up its key. Left unset, the
+key is `batch_put_documents:<uuid>`.
+
+`batch_get_documents` returns every document asked for in exactly one of two
+lists, `documents` and `missing`, each in the order of the request. **A
+missing document is not an error.** Each found document carries its
+`version`, ready for `with_if_version`. All are read on one state of the
+storage, so a batch written together comes back together or not at all; the
+server's document cache is bypassed for that reason.
+
+An empty batch is a `RociaDbError::Validation`, before any call. The server's
+limits are configurable and its own to enforce, all as `INVALID_ARGUMENT`: at
+most `limits.max_batch_docs` documents (100 by default), no document named
+twice, and for a write each body at most `limits.max_doc_bytes` and all of
+them together at most `limits.max_batch_bytes` (8 MiB by default). A read's
+response carries every document found — up to a hundred times the size of
+one, so past 4 MiB raise the client's ceiling with
+`RociaDbBuilder::max_decoding_message_size`. On the server's TiKV backend a
+batch over 4 MiB can fail with `INTERNAL`.
+
+Both need **rocia-db 1.1.0** or later: an older server answers
+`UNIMPLEMENTED`, and a write then has to go one `put_document` at a time.
+
 ## Binding a graph node to a document
 
 `DocumentWriteOptions::with_node_binding` makes the same call also upsert
