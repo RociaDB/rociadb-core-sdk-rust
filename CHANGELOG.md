@@ -116,6 +116,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_decoding_message_size`, or the call fails with `OUT_OF_RANGE`.
   `neighbors_out` / `neighbors_in` and `Neighbor` are unchanged. See
   *Neighbors with their payloads* in `docs/graph.md`.
+- **`download_file_range` and `DownloadRange`**, for the `offset`, `length`
+  and `if_version` the 1.1.0 contract adds to `Download`.
+  `download_file_range(tenant_id, bucket, file_id, DownloadRange)` opens a
+  stream of part of a file — `with_offset`, `with_length` — only while it is
+  at the version `with_if_version` names, a `FileMetadata::version`: that is
+  what resumes an interrupted download without appending a new upload to an
+  old one. An `offset` equal to the size is an empty stream; past it,
+  `OUT_OF_RANGE` with reason `out_of_range`; a range past the end stops at the
+  end; a stale version is `FAILED_PRECONDITION`, `version_mismatch`
+  (`is_version_mismatch()`). A zero `length` or an empty `if_version` is a
+  `RociaDbError::Validation` before any call. Opened like
+  `download_file_stream`, with no `request_timeout`. No checksum covers a
+  range. **A server older than rocia-db 1.1.0 ignores the range and serves the
+  whole file**: check that `stat_file(..).version` is `Some` first.
+  `download_file_stream` is unchanged. See *Part of a file, and resuming a
+  download* in `docs/files.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not

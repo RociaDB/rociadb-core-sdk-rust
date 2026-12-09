@@ -95,6 +95,88 @@ const FILE_TIMESTAMP_CONTEXT: &str = "file timestamp";
 /// `±hh:mm` offset is 35 characters — so a realistic mistake is quoted whole.
 const MAX_QUOTED_TIMESTAMP_CHARS: usize = 64;
 
+/// Which bytes of a stored file [`RociaDbClient::download_file_range`]
+/// serves, and the version they must still belong to.
+///
+/// The default is the whole file, at whatever version is published: the same
+/// bytes [`RociaDbClient::download_file_stream`] serves.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadRange {
+    /// The first byte served, `0` by default. Equal to the file's size, the
+    /// stream is empty and succeeds — resuming a download that had received
+    /// everything; past it, the call fails with `OUT_OF_RANGE`, reason
+    /// `out_of_range`.
+    pub offset: u64,
+    /// The most bytes served, or `None` to read to the end of the file. A
+    /// range reaching past the end stops at the end. `Some(0)` is refused
+    /// with a [`RociaDbError::Validation`] before any call: leave it unset for
+    /// "everything".
+    pub length: Option<u64>,
+    /// Serve the bytes only if the file's published version is still this
+    /// one — a [`FileMetadata::version`] read earlier — and otherwise fail
+    /// with `FAILED_PRECONDITION`, reason `version_mismatch`, which
+    /// [`RociaDbError::is_version_mismatch`] tests. This is what stops the end
+    /// of a new upload being appended to the start of an old one. An empty
+    /// version is refused with a [`RociaDbError::Validation`] before any call.
+    pub if_version: Option<String>,
+}
+
+impl DownloadRange {
+    /// The whole file, at any version.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start at byte `offset`.
+    pub fn with_offset(mut self, offset: u64) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Serve at most `length` bytes.
+    pub fn with_length(mut self, length: u64) -> Self {
+        self.length = Some(length);
+        self
+    }
+
+    /// Serve the bytes only while the published version is `version`.
+    pub fn with_if_version(mut self, version: impl Into<String>) -> Self {
+        self.if_version = Some(version.into());
+        self
+    }
+}
+
+/// Build the `Download` request for `range`, refusing a zero `length` and an
+/// empty `if_version` as the server would, before any call.
+fn build_download_request(
+    tenant_id: &str,
+    bucket: &str,
+    file_id: &str,
+    range: DownloadRange,
+) -> Result<DownloadRequest> {
+    if range.length == Some(0) {
+        return Err(RociaDbError::Validation(
+            "a download range length must be positive; leave it unset to read to the end"
+                .to_string(),
+        ));
+    }
+    if range.if_version.as_deref() == Some("") {
+        return Err(RociaDbError::Validation(
+            "a download range if_version must not be empty; leave it unset to read any version"
+                .to_string(),
+        ));
+    }
+    Ok(DownloadRequest {
+        tenant_id: tenant_id.to_string(),
+        bucket: bucket.to_string(),
+        file_id: file_id.to_string(),
+        offset: range.offset,
+        length: range.length,
+        if_version: range.if_version,
+    })
+}
+
 /// Metadata recorded for one stored file, as returned by
 /// [`RociaDbClient::stat_file`].
 ///
@@ -158,9 +240,11 @@ pub struct FileMetadata {
     /// [`created_at`](Self::created_at). Equal to `created_at` until the file
     /// is replaced, for a file whose dates the server stamped.
     pub updated_at: FileTimestamp,
-    /// The **published version** of the file: the value to pass back so that a
-    /// later read gets this version and no other, or nothing. `None` from a
-    /// server older than rocia-db 1.1.0, which does not report one.
+    /// The **published version** of the file: the value to pass back, with
+    /// [`DownloadRange::with_if_version`], so that a later
+    /// [`RociaDbClient::download_file_range`] gets this version and no other,
+    /// or nothing. `None` from a server older than rocia-db 1.1.0, which does
+    /// not report one — nor honour a range.
     ///
     /// **Every committed upload changes it, identical bytes included**: unlike a
     /// document's version, it does not mean "same content" but "same upload",
@@ -1262,15 +1346,110 @@ impl RociaDbClient {
             file_id = file_id,
             "downloading file"
         );
+        let request = build_download_request(tenant_id, bucket, file_id, DownloadRange::new())?;
+        self.open_download(request).await
+    }
+
+    /// Open a stream of **part** of a stored file: the bytes `range` names,
+    /// and only while the file is still at the version it names.
+    ///
+    /// Opened exactly like [`RociaDbClient::download_file_stream`] — the
+    /// same token handling, the same single replay on `UNAUTHENTICATED`, and
+    /// no [`request_timeout`](crate::RociaDbBuilder::request_timeout) on the
+    /// transfer — and its chunks arrive the same way, in order, the first
+    /// and the last cut at the range's bounds. See [`DownloadRange`] for the
+    /// rules on each field; the errors of a range are those of the call that
+    /// opens it:
+    ///
+    /// - an `offset` past the end of the file: `OUT_OF_RANGE`, reason
+    ///   `out_of_range`. An `offset` equal to the size is an empty stream;
+    /// - a stale [`DownloadRange::with_if_version`]: `FAILED_PRECONDITION`,
+    ///   reason `version_mismatch` — [`RociaDbError::is_version_mismatch`];
+    /// - an absent file: `NOT_FOUND`, version or not;
+    /// - a zero `length` or an empty `if_version`: a
+    ///   [`RociaDbError::Validation`], before any call.
+    ///
+    /// # Resuming a download
+    ///
+    /// Pin the version **when the download starts** — the
+    /// [`FileMetadata::version`] that [`RociaDbClient::stat_file`] reports
+    /// before the first byte — and ask for every part with it, each from the
+    /// number of bytes already received. Reading the version again at resume
+    /// time would pin whatever was published by then, and append a new
+    /// upload's end to an old one's start. The stream hands back a raw
+    /// `tonic::Status`, hence the boxed error:
+    ///
+    /// ```rust,no_run
+    /// # use rociadb_sdk::{DownloadRange, RociaDbClient};
+    /// # async fn fetch(client: &RociaDbClient) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    /// let stat = client.stat_file("tenant-1", "assets", "video.mp4").await?;
+    /// let Some(version) = stat.version else {
+    ///     // A server older than rocia-db 1.1.0 ignores ranges: no resuming.
+    ///     return Ok(client.download_file("tenant-1", "assets", "video.mp4").await?);
+    /// };
+    /// let mut received = Vec::new();
+    /// for _attempt in 0..3 {
+    ///     let range = DownloadRange::new()
+    ///         .with_offset(received.len() as u64)
+    ///         .with_if_version(version.clone());
+    ///     // A `version_mismatch` here means the file was replaced since the
+    ///     // download started: what was received belongs to no current file.
+    ///     let mut stream = client
+    ///         .download_file_range("tenant-1", "assets", "video.mp4", range)
+    ///         .await?;
+    ///     loop {
+    ///         match stream.message().await {
+    ///             Ok(Some(message)) => received.extend_from_slice(&message.chunk),
+    ///             Ok(None) => return Ok(received),
+    ///             // Interrupted: resume from what arrived.
+    ///             Err(_) => break,
+    ///         }
+    ///     }
+    /// }
+    /// Err("the download kept failing".into())
+    /// # }
+    /// ```
+    ///
+    /// **A server older than rocia-db 1.1.0 ignores all three fields** and
+    /// serves the whole file from byte 0, with no error: appended to bytes
+    /// already received, it would corrupt the result silently. Check that
+    /// [`FileMetadata::version`] is `Some` before relying on a range, as
+    /// above.
+    ///
+    /// # No checksum covers a range
+    ///
+    /// [`FileMetadata::checksum`] is the digest of the **whole** file, so
+    /// the bytes of a range cannot be checked against it on their own; the
+    /// verifying downloads ([`RociaDbClient::download_file_verified`] and
+    /// [`RociaDbClient::download_file_verified_to`]) take no range for that
+    /// reason. A resumed download can be checked once it is complete, by
+    /// hashing every byte received — the first part included — and comparing
+    /// the digest with the checksum of the version it was pinned to.
+    pub async fn download_file_range(
+        &self,
+        tenant_id: &str,
+        bucket: &str,
+        file_id: &str,
+        range: DownloadRange,
+    ) -> Result<Streaming<DownloadResponse>> {
+        debug!(
+            tenant_id = tenant_id,
+            bucket = bucket,
+            file_id = file_id,
+            offset = range.offset,
+            length = range.length,
+            pinned = range.if_version.is_some(),
+            "downloading file range"
+        );
+        let request = build_download_request(tenant_id, bucket, file_id, range)?;
+        self.open_download(request).await
+    }
+
+    /// Open a `Download` stream for `request`: the one path behind
+    /// [`RociaDbClient::download_file_stream`] and
+    /// [`RociaDbClient::download_file_range`].
+    async fn open_download(&self, request: DownloadRequest) -> Result<Streaming<DownloadResponse>> {
         self.refresh_token_before_stream(DOWNLOAD_OPERATION).await;
-        let request = DownloadRequest {
-            tenant_id: tenant_id.to_string(),
-            bucket: bucket.to_string(),
-            file_id: file_id.to_string(),
-            offset: 0,
-            length: None,
-            if_version: None,
-        };
         // `server_streaming` rather than `unary`: the same refresh-and-retry,
         // deliberately without the per-RPC deadline. See its documentation for
         // what a `grpc-timeout` header would do to a server-streaming call.
@@ -2385,6 +2564,7 @@ mod tests {
         parse_rfc3339, preallocated_download_capacity, rechunk_upload_requests, resolve_checksum,
         resolve_checksum_offloaded, validate_file_size,
     };
+    use super::{DownloadRange, build_download_request};
     use crate::pb::upstream::v1::{StatResponse, UploadRequest};
     use crate::test_support::{lazy_test_client, lazy_test_client_with_max_file_bytes};
     use crate::{Bytes, RociaDbError};
@@ -2401,6 +2581,49 @@ mod tests {
     /// as a constant — `[u8; 32]` carries it — but the tests still assert
     /// against the number itself.
     const CHECKSUM_LEN: usize = 32;
+
+    #[test]
+    fn a_range_maps_to_the_download_request() {
+        let request = build_download_request(
+            "t",
+            "b",
+            "f",
+            DownloadRange::new()
+                .with_offset(3)
+                .with_length(4)
+                .with_if_version("00000000000000000001"),
+        )
+        .expect("a valid range");
+        assert_eq!(request.offset, 3);
+        assert_eq!(request.length, Some(4));
+        assert_eq!(request.if_version.as_deref(), Some("00000000000000000001"));
+
+        let whole = build_download_request("t", "b", "f", DownloadRange::new()).expect("valid");
+        assert_eq!(
+            (whole.offset, whole.length, whole.if_version),
+            (0, None, None)
+        );
+    }
+
+    #[test]
+    fn a_zero_length_range_is_a_validation_error() {
+        let error = build_download_request("t", "b", "f", DownloadRange::new().with_length(0))
+            .expect_err("a zero length would read nothing");
+        assert!(
+            matches!(&error, RociaDbError::Validation(message) if message.contains("length")),
+            "got: {error:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_if_version_range_is_a_validation_error() {
+        let error = build_download_request("t", "b", "f", DownloadRange::new().with_if_version(""))
+            .expect_err("an empty version names no version");
+        assert!(
+            matches!(&error, RociaDbError::Validation(message) if message.contains("if_version")),
+            "got: {error:?}"
+        );
+    }
 
     /// First-message metadata for tenant `tenant`, bucket `bucket`, file
     /// `file`, an all-zero checksum and no dates: everything the chunking

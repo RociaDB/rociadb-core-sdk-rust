@@ -413,7 +413,8 @@ impl RociaDbError {
     ///
     /// For most errors it is the snake_case name of the gRPC code returned
     /// alongside it — `invalid_argument`, `not_found`, `already_exists`,
-    /// `permission_denied`, `unauthenticated`, `internal` — and there
+    /// `permission_denied`, `unauthenticated`, `out_of_range`, `internal` —
+    /// and there
     /// branching on `reason()` partitions errors no differently than
     /// branching on [`Self::code`] (or the `is_*` predicates) already does.
     /// [`tonic::Code::Aborted`] carries `"conflict"` rather than `"aborted"`;
@@ -507,7 +508,12 @@ impl RociaDbError {
 
     /// True when a conditional write was refused because the stored item no
     /// longer has the version the write named: `FAILED_PRECONDITION` with the
-    /// reason `version_mismatch`.
+    /// reason `version_mismatch`. A
+    /// [`download_file_range`](crate::RociaDbClient::download_file_range)
+    /// pinned with [`DownloadRange::with_if_version`](crate::DownloadRange::with_if_version)
+    /// fails the same way when the file was replaced since its version was
+    /// read: what was received of it belongs to no current file, so start
+    /// the download over.
     ///
     /// Someone else wrote the item since it was read — or deleted it. The
     /// refused write wrote nothing, and replaying it as is fails the same way:

@@ -428,6 +428,71 @@ whatever the transport already provides — TLS and HTTP/2 framing catch
 corruption in transit, which says nothing about whether the bytes stored on
 the server still match what was uploaded.
 
+### Part of a file, and resuming a download
+
+`download_file_range` opens the same kind of stream for **part** of a file:
+the bytes a `DownloadRange` names, and only while the file is at the version
+it names. It is opened exactly like `download_file_stream` — same token
+handling, same single replay on `UNAUTHENTICATED`, no `request_timeout` on
+the transfer.
+
+| `DownloadRange` | Default | Rule |
+| --------------- | ------- | ---- |
+| `with_offset(u64)` | `0` | the first byte served. Equal to the size: an empty stream, which succeeds. Past it: `OUT_OF_RANGE`, reason `out_of_range` |
+| `with_length(u64)` | to the end | the most bytes served; a range reaching past the end stops at the end. `0` is a `RociaDbError::Validation`, before any call |
+| `with_if_version(v)` | any version | serve only while the published version is `v`, a `FileMetadata::version` read earlier; otherwise `FAILED_PRECONDITION`, reason `version_mismatch` (`is_version_mismatch()`). Empty is a `RociaDbError::Validation`. An absent file stays `NOT_FOUND` |
+
+To resume a download, pin the version **when it starts** and ask for each
+part with it, from the number of bytes already received:
+
+```rust,no_run
+use rociadb_sdk::{DownloadRange, RociaDbBuilder};
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+let stat = client.stat_file("tenant-1", "assets", "video.mp4").await?;
+let Some(version) = stat.version else {
+    // A server older than rocia-db 1.1.0 ignores ranges: no resuming.
+    let _whole = client.download_file("tenant-1", "assets", "video.mp4").await?;
+    return Ok(());
+};
+let mut received = Vec::new();
+'attempts: for _attempt in 0..3 {
+    let range = DownloadRange::new()
+        .with_offset(received.len() as u64)
+        .with_if_version(version.clone());
+    let mut stream = client
+        .download_file_range("tenant-1", "assets", "video.mp4", range)
+        .await?;
+    loop {
+        match stream.message().await {
+            Ok(Some(message)) => received.extend_from_slice(&message.chunk),
+            Ok(None) => break 'attempts,
+            Err(_interrupted) => continue 'attempts,
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+Three things the range does not do:
+
+- **A server older than rocia-db 1.1.0 ignores all three fields** and serves
+  the whole file from byte 0, without an error. Appended to the bytes
+  already received, that would corrupt the result silently — hence the
+  check that `stat.version` is `Some` before relying on a range.
+- **Reading the version again at resume time defeats the pin**: it names
+  whatever is published by then, and the end of a new upload would be
+  appended to the start of the old one. A `version_mismatch` is the signal
+  that the file changed under the download: start over.
+- **No checksum covers a range.** `FileMetadata::checksum` is the digest of
+  the whole file, so a part cannot be checked on its own, and the verifying
+  downloads below take no range. A resumed download can be checked once
+  complete, by hashing every byte received against the checksum of the
+  version it was pinned to.
+
 ### The verified downloads, and what they actually prove
 
 Both call `stat_file` first, stream the download while feeding every chunk to a
@@ -511,7 +576,9 @@ identical bytes included**: it says "the same upload", not "the same content"
 — a document's version is the other way round. It is opaque, so compare it for
 equality and nothing else. A file stored before the server tracked versions
 reports the fixed value `"legacy"`, which no later upload can carry. A server
-older than 1.1.0 sends none, and `version` is `None`.
+older than 1.1.0 sends none, and `version` is `None`. It is the value
+`DownloadRange::with_if_version` takes — see [Part of a file, and resuming a
+download](#part-of-a-file-and-resuming-a-download).
 
 ```rust,no_run
 use rociadb_sdk::RociaDbBuilder;

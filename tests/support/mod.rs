@@ -772,7 +772,7 @@ impl Drop for FakeServer {
 
 /// The `reason` trailing metadata the real server attaches to a status.
 ///
-/// Six of the seven values are the snake_case name of the code;
+/// Seven of the eight values are the snake_case name of the code;
 /// [`Code::Aborted`] is the exception and reads `conflict`. Codes the server
 /// never produces itself (`UNAVAILABLE` is the transport's, not the
 /// application's) carry no reason, so a test scripting one sees exactly what
@@ -785,6 +785,7 @@ pub fn reason_for(code: Code) -> Option<&'static str> {
         Code::PermissionDenied => Some("permission_denied"),
         Code::Unauthenticated => Some("unauthenticated"),
         Code::Aborted => Some("conflict"),
+        Code::OutOfRange => Some("out_of_range"),
         Code::Internal => Some("internal"),
         _ => None,
     }
@@ -2370,9 +2371,27 @@ impl FileService for FakeService {
         request: Request<pb::DownloadRequest>,
     ) -> Result<Response<Self::DownloadStream>, Status> {
         self.enter_unary("Download", &request).await?;
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let file = {
             let state = self.lock();
+            if state.rocia_db_1_0 {
+                // Fields 4 to 6 are unknown to a 1.0 server: the whole file.
+                request.offset = 0;
+                request.length = None;
+                request.if_version = None;
+            }
+            // The real server's order: the arguments, then the file, then its
+            // version, then the range against its size.
+            if request.length == Some(0) {
+                return Err(invalid_argument(
+                    "length must be positive; leave it unset to read to the end",
+                ));
+            }
+            if request.if_version.as_deref() == Some("") {
+                return Err(invalid_argument(
+                    "if_version must not be empty; leave it unset to read any version",
+                ));
+            }
             state
                 .files
                 .get(&(request.tenant_id, request.bucket))
@@ -2380,12 +2399,36 @@ impl FileService for FakeService {
                 .cloned()
                 .ok_or_else(|| not_found(format!("file {} not found", request.file_id)))?
         };
-        let mut chunks: Vec<Result<pb::DownloadResponse, Status>> = file
-            .bytes
-            .chunks(DOWNLOAD_CHUNK)
-            .map(|chunk| {
+        if let Some(expected) = &request.if_version
+            && *expected != file.version
+        {
+            return Err(version_mismatch(
+                "if_version does not match the published version: the file was replaced",
+            ));
+        }
+        let size = file.bytes.len() as u64;
+        if request.offset > size {
+            return Err(status(
+                Code::OutOfRange,
+                format!(
+                    "offset {} is past the end of the file ({size} bytes)",
+                    request.offset
+                ),
+            ));
+        }
+        let end = request.length.map_or(size, |length| {
+            request.offset.saturating_add(length).min(size)
+        });
+        // The stored chunk grid, cut to the range: the first and the last
+        // chunk of a range are shortened to its bounds, the others whole.
+        let (start, end) = (request.offset as usize, end as usize);
+        let mut chunks: Vec<Result<pb::DownloadResponse, Status>> = (0..file.bytes.len())
+            .step_by(DOWNLOAD_CHUNK)
+            .map(|at| (at.max(start), (at + DOWNLOAD_CHUNK).min(end)))
+            .filter(|(from, to)| from < to)
+            .map(|(from, to)| {
                 Ok(pb::DownloadResponse {
-                    chunk: chunk.to_vec(),
+                    chunk: file.bytes[from..to].to_vec(),
                 })
             })
             .collect();

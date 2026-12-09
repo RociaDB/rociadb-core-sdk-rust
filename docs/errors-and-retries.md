@@ -125,7 +125,8 @@ all three return `None`.
 
 For most errors the `reason` is exactly the snake_case name of the code
 returned alongside it — `invalid_argument`, `not_found`, `already_exists`,
-`permission_denied`, `unauthenticated`, `internal` — so branching on
+`permission_denied`, `unauthenticated`, `out_of_range`, `internal` — so
+branching on
 `reason()` partitions them no differently than branching on `code()`.
 `ABORTED` carries `"conflict"` rather than the `"aborted"` the pattern would
 predict; the naming carries no extra meaning.
@@ -136,7 +137,7 @@ only the `reason` says why — which decides what to do next. Branch on
 
 | Code | `reason` | What happened | Replay? |
 | ---- | -------- | ------------- | ------- |
-| `FAILED_PRECONDITION` | `version_mismatch` | a conditional write named a version the stored item no longer has — written or deleted by someone else since the read. Nothing was written, and the server did not keep the call's `request_id` | **not as is** — read again with `get_document_versioned` / `get_node_versioned`, decide, and write with the new version (`is_version_mismatch()`) |
+| `FAILED_PRECONDITION` | `version_mismatch` | a conditional write named a version the stored item no longer has — written or deleted by someone else since the read. Nothing was written, and the server did not keep the call's `request_id`. Or a `download_file_range` pinned to a file version that a new upload has replaced | **not as is** — read again with `get_document_versioned` / `get_node_versioned`, decide, and write with the new version (`is_version_mismatch()`); for a download, start over from byte 0 with the new version |
 | `FAILED_PRECONDITION` | `tenant_purging` | the operator is erasing this tenant; any call naming it is refused, reads included | **no** — nothing it held will be served again; once the purge ends, the tenant starts over empty on its next write |
 | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | the whole installation is being decommissioned | **no**, not here and not on another node of the same installation |
 | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | the write would take the installation past `limits.max_storage_bytes`; the message gives usage and quota in bytes | **not as is** — reads, deletes and writes that do not grow still pass, so free space first |
@@ -191,7 +192,7 @@ let document = match outcome {
 | `is_not_found()` | `NOT_FOUND` | every single-item read can return it, and so can `add_edge` when an endpoint node is missing, and `shortest_path` when `from`, `to` or a waypoint is not a node. Listings return an empty page instead, and the deletes are idempotent, so neither ever reports it |
 | `is_invalid_argument()` | `INVALID_ARGUMENT` | a rule only the server knows; retrying changes nothing |
 | `is_already_exists()` | `ALREADY_EXISTS` | `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule, and a write under `with_if_absent()` whose id is taken |
-| `is_version_mismatch()` | `FAILED_PRECONDITION`, reason `version_mismatch` | a write under `with_if_version()` whose version is no longer the stored one: nothing was written; read again, then decide |
+| `is_version_mismatch()` | `FAILED_PRECONDITION`, reason `version_mismatch` | a write under `with_if_version()` whose version is no longer the stored one: nothing was written; read again, then decide. Also a `download_file_range` pinned with `DownloadRange::with_if_version` to a file replaced since: start the download over |
 | `is_aborted()` | `ABORTED` | a transient storage conflict the caller is expected to replay — below |
 
 ## `ABORTED`: the code every caller must replay

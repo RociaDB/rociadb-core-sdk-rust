@@ -301,7 +301,9 @@ pub use document::{
     DocumentWriteOptions, NodeBinding,
 };
 pub use error::{Result, RociaDbError};
-pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
+pub use file::{
+    DownloadRange, FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions,
+};
 pub use graph::{
     Edge, EdgeInput, GraphPath, Neighbor, NeighborEntry, NeighborNode, NeighborOptions, NodeInput,
     PathDirection, PathStep, ShortestPathOptions,

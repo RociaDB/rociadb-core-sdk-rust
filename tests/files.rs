@@ -8,7 +8,8 @@
 mod support;
 
 use rociadb_sdk::{
-    Bytes, FileStreamUploadOptions, FileUploadOptions, RociaDbError, UploadRequest, WriteOptions,
+    Bytes, DownloadRange, DownloadResponse, FileStreamUploadOptions, FileUploadOptions,
+    RociaDbError, UploadRequest, WriteOptions,
 };
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -1606,4 +1607,229 @@ async fn stat_file_version_is_none_against_rocia_db_1_0() {
         .await
         .expect("stat must succeed");
     assert_eq!(stat.version, None, "a 1.0 server sends no version");
+}
+
+/// Every byte of a download stream, or the status that ended it.
+async fn read_stream(
+    mut stream: tonic::codec::Streaming<DownloadResponse>,
+) -> Result<Vec<u8>, tonic::Status> {
+    let mut bytes = Vec::new();
+    while let Some(message) = stream.message().await? {
+        bytes.extend_from_slice(&message.chunk);
+    }
+    Ok(bytes)
+}
+
+/// Upload `len` bytes of [`payload`] as `file_id` and return them.
+async fn seed_file(client: &rociadb_sdk::RociaDbClient, file_id: &str, len: usize) -> Vec<u8> {
+    let bytes = payload(len);
+    client
+        .upload_file(
+            TENANT,
+            BUCKET,
+            file_id,
+            bytes.clone(),
+            FileUploadOptions::new(),
+        )
+        .await
+        .expect("seeding must succeed");
+    bytes
+}
+
+#[tokio::test]
+async fn download_file_range_serves_the_requested_bytes() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // More than one of the server's download chunks.
+    let bytes = seed_file(&client, "ranged.bin", 200_000).await;
+
+    let stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "ranged.bin",
+            DownloadRange::new().with_offset(3).with_length(4),
+        )
+        .await
+        .expect("the range must open");
+    assert_eq!(read_stream(stream).await.expect("complete"), bytes[3..7]);
+
+    let call = server.calls_for("Download").pop().expect("recorded");
+    assert_eq!(call.field("offset"), &serde_json::json!(3));
+    assert_eq!(call.field("length"), &serde_json::json!(4));
+
+    // A range across a chunk boundary of the server's slicing, and one that
+    // starts inside a later chunk and runs to the end.
+    for (offset, length) in [(65_000_u64, Some(2_000_u64)), (150_001, None)] {
+        let mut range = DownloadRange::new().with_offset(offset);
+        if let Some(length) = length {
+            range = range.with_length(length);
+        }
+        let stream = client
+            .download_file_range(TENANT, BUCKET, "ranged.bin", range)
+            .await
+            .expect("the range must open");
+        let start = offset as usize;
+        let end = length.map_or(bytes.len(), |length| start + length as usize);
+        assert_eq!(
+            read_stream(stream).await.expect("complete"),
+            bytes[start..end],
+            "offset {offset}, length {length:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_range_reaching_past_the_end_stops_at_the_end() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let bytes = seed_file(&client, "short.bin", 100).await;
+
+    let stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "short.bin",
+            DownloadRange::new().with_offset(90).with_length(1_000_000),
+        )
+        .await
+        .expect("a range past the end is not an error");
+    assert_eq!(read_stream(stream).await.expect("complete"), bytes[90..]);
+
+    let stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "short.bin",
+            DownloadRange::new().with_offset(1).with_length(u64::MAX),
+        )
+        .await
+        .expect("offset + length must not overflow");
+    assert_eq!(read_stream(stream).await.expect("complete"), bytes[1..]);
+}
+
+#[tokio::test]
+async fn offset_at_the_size_is_an_empty_stream_and_past_it_out_of_range() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_file(&client, "done.bin", 100).await;
+
+    let stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "done.bin",
+            DownloadRange::new().with_offset(100),
+        )
+        .await
+        .expect("resuming a complete download succeeds");
+    assert!(read_stream(stream).await.expect("complete").is_empty());
+
+    let error = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "done.bin",
+            DownloadRange::new().with_offset(101),
+        )
+        .await
+        .expect_err("an offset past the end is refused when the call opens");
+    assert_eq!(error.code(), Some(Code::OutOfRange), "got: {error}");
+    assert_eq!(error.reason(), Some("out_of_range"));
+}
+
+#[tokio::test]
+async fn a_stale_if_version_is_a_version_mismatch() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_file(&client, "moving.bin", 100).await;
+    let first = client
+        .stat_file(TENANT, BUCKET, "moving.bin")
+        .await
+        .expect("stat must succeed")
+        .version
+        .expect("a 1.1 server reports the version");
+
+    let stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "moving.bin",
+            DownloadRange::new()
+                .with_offset(50)
+                .with_if_version(first.clone()),
+        )
+        .await
+        .expect("the current version is served");
+    assert_eq!(read_stream(stream).await.expect("complete").len(), 50);
+
+    // A new upload is a new version, even of the same length.
+    seed_file(&client, "moving.bin", 100).await;
+    let error = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "moving.bin",
+            DownloadRange::new().with_offset(50).with_if_version(first),
+        )
+        .await
+        .expect_err("the file was replaced since the version was read");
+    assert!(error.is_version_mismatch(), "got: {error}");
+
+    let absent = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "absent.bin",
+            DownloadRange::new().with_if_version("00000000000000000001"),
+        )
+        .await
+        .expect_err("an absent file stays NOT_FOUND");
+    assert!(absent.is_not_found(), "got: {absent}");
+}
+
+#[tokio::test]
+async fn a_range_against_rocia_db_1_0_serves_the_whole_file() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    let bytes = seed_file(&client, "old.bin", 100).await;
+
+    let stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "old.bin",
+            DownloadRange::new()
+                .with_offset(10)
+                .with_length(5)
+                .with_if_version("00000000000000000001"),
+        )
+        .await
+        .expect("a 1.0 server ignores the range and the version");
+    assert_eq!(
+        read_stream(stream).await.expect("complete"),
+        bytes,
+        "which is why a caller checks stat_file(..).version first"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_range_is_refused_before_any_call() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    for range in [
+        DownloadRange::new().with_length(0),
+        DownloadRange::new().with_if_version(""),
+    ] {
+        let error = client
+            .download_file_range(TENANT, BUCKET, "any.bin", range.clone())
+            .await
+            .expect_err("refused client-side");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "{range:?}: {error:?}"
+        );
+    }
+    assert_eq!(server.call_count("Download"), 0);
 }
