@@ -57,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rocia-db 1.1.0 refuses the comparisons with `INVALID_ARGUMENT`. The enum is
   `#[non_exhaustive]`, so a `match` on it already has a wildcard arm. See
   *Comparisons* in `docs/documents.md`.
+- **`FileMetadata::version`**, the `version` that `Stat` reports since the
+  1.1.0 contract: an opaque name for the file's published version, new on every
+  committed upload, identical bytes included. Compare it for equality only. A
+  server older than rocia-db 1.1.0 sends none, and the field is `None`.
+  `FileMetadata` is `#[non_exhaustive]`, so the new field breaks nothing. See
+  *Metadata, listing and deletion* in `docs/files.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not
@@ -76,6 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing field. `proto/CONTRACT` reads `1.1.0`, and `scripts/check-proto.sh`
   also accepts a release candidate's version there. Every existing call behaves
   as before, against any server.
+- **Two `FileMetadata` of the same bytes can now compare unequal.** Its
+  `PartialEq` covers the new `version` field, which a 1.1.0 server changes on
+  every upload. Code that compared two `stat_file` results to detect a change of
+  content should compare `checksum` (and `size_bytes`) instead; code that meant
+  "has the file been re-uploaded" can now rely on `version`.
 - **`Neighbor` is now a type this crate owns**, instead of the generated
   message re-exported. It is the 2.0.0 type exactly — the same two fields,
   derives, `serde` shape and protobuf encoding — so code that builds one with a

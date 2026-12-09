@@ -640,7 +640,8 @@ pub(crate) fn page_request(
     }))
 }
 
-/// Map the protobuf empty-string cursor to `None`.
+/// Map a protobuf empty string to `None`: a cursor that marks the last page,
+/// or a `version` that a server older than rocia-db 1.1.0 does not send.
 pub(crate) fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }

@@ -2,7 +2,7 @@
 //! raw `upload_file_stream` escape hatch and the two server-side rules it can
 //! break, a byte-exact download of a file larger than one chunk, the two
 //! verifying downloads and every failure mode they have, the metadata `stat_file`
-//! reports and its two timestamps, the client-side file size ceiling, idempotent
+//! reports, its two timestamps and its version, the client-side file size ceiling, idempotent
 //! deletes, and the two listings.
 
 mod support;
@@ -1543,4 +1543,67 @@ async fn an_upload_with_one_date_and_not_the_other_is_refused_by_the_server() {
             .expect_err("a refused upload publishes nothing")
             .is_not_found()
     );
+}
+
+#[tokio::test]
+async fn stat_file_version_changes_on_every_upload_even_with_identical_bytes() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let bytes = payload(1000);
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        client
+            .upload_file(
+                TENANT,
+                BUCKET,
+                "same.bin",
+                bytes.clone(),
+                FileUploadOptions::new(),
+            )
+            .await
+            .expect("the upload must succeed");
+        let stat = client
+            .stat_file(TENANT, BUCKET, "same.bin")
+            .await
+            .expect("stat must succeed");
+        versions.push(
+            stat.version
+                .expect("a 1.1 server reports the published version"),
+        );
+    }
+    assert_ne!(
+        versions[0], versions[1],
+        "every committed upload is a new version, even of identical bytes"
+    );
+    let again = client
+        .stat_file(TENANT, BUCKET, "same.bin")
+        .await
+        .expect("stat must succeed");
+    assert_eq!(
+        again.version.as_deref(),
+        Some(versions[1].as_str()),
+        "reading twice without an upload in between returns the same version"
+    );
+}
+
+#[tokio::test]
+async fn stat_file_version_is_none_against_rocia_db_1_0() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    client
+        .upload_file(
+            TENANT,
+            BUCKET,
+            "old.bin",
+            payload(10),
+            FileUploadOptions::new(),
+        )
+        .await
+        .expect("the upload must succeed");
+    let stat = client
+        .stat_file(TENANT, BUCKET, "old.bin")
+        .await
+        .expect("stat must succeed");
+    assert_eq!(stat.version, None, "a 1.0 server sends no version");
 }

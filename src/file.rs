@@ -106,7 +106,9 @@ const MAX_QUOTED_TIMESTAMP_CHARS: usize = 64;
 /// answers with, which is what lets [`created_at`](Self::created_at) and
 /// [`updated_at`](Self::updated_at) be [`FileTimestamp`]s — a value that keeps
 /// the server's own text and parses it only when asked — instead of bare
-/// [`String`]s. The other three fields carry exactly what the wire carries.
+/// [`String`]s, and [`version`](Self::version) an `Option` that is `None` where
+/// the wire carries an empty string. The other three fields carry exactly what
+/// the wire carries.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMetadata {
@@ -156,6 +158,17 @@ pub struct FileMetadata {
     /// [`created_at`](Self::created_at). Equal to `created_at` until the file
     /// is replaced, for a file whose dates the server stamped.
     pub updated_at: FileTimestamp,
+    /// The **published version** of the file: the value to pass back so that a
+    /// later read gets this version and no other, or nothing. `None` from a
+    /// server older than rocia-db 1.1.0, which does not report one.
+    ///
+    /// **Every committed upload changes it, identical bytes included**: unlike a
+    /// document's version, it does not mean "same content" but "same upload",
+    /// which is what resuming a download needs. It is opaque — compare it for
+    /// equality only, and do not read anything into its form. A file stored
+    /// before the server tracked versions reports a fixed value
+    /// (`"legacy"`) that no later upload can carry.
+    pub version: Option<String>,
 }
 
 impl From<StatResponse> for FileMetadata {
@@ -166,6 +179,7 @@ impl From<StatResponse> for FileMetadata {
             checksum: response.checksum,
             created_at: FileTimestamp::new(response.created_at),
             updated_at: FileTimestamp::new(response.updated_at),
+            version: non_empty(response.version),
         }
     }
 }
@@ -3696,6 +3710,34 @@ mod tests {
         assert_eq!(metadata.created_at.as_str(), "2024-01-01T00:00:00Z");
         assert_eq!(metadata.updated_at.as_str(), "2024-03-01T12:30:45.5+02:00");
         assert_eq!(metadata, metadata.clone());
+    }
+
+    #[test]
+    fn empty_stat_version_becomes_none() {
+        let stat = |version: &str| StatResponse {
+            size_bytes: 1,
+            content_type: String::new(),
+            checksum: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            version: version.to_string(),
+        };
+        assert_eq!(
+            FileMetadata::from(stat("")).version,
+            None,
+            "an empty version is a server older than 1.1, which does not send one"
+        );
+        assert_eq!(
+            FileMetadata::from(stat("00000000000000000042"))
+                .version
+                .as_deref(),
+            Some("00000000000000000042")
+        );
+        assert_eq!(
+            FileMetadata::from(stat("legacy")).version.as_deref(),
+            Some("legacy"),
+            "the version is opaque: whatever the server sends is kept as is"
+        );
     }
 
     #[test]

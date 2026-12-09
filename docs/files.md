@@ -501,9 +501,17 @@ it arrives and compare the digest against `stat_file`'s `checksum` at the end.
 | `checksum` | `Vec<u8>` | the SHA-256 digest the uploader declared, 32 raw bytes, **never verified by the server** |
 | `created_at` | `FileTimestamp` | when this `file_id` was first uploaded |
 | `updated_at` | `FileTimestamp` | when it was most recently uploaded — equal to `created_at` until the file is replaced |
+| `version` | `Option<String>` | the published version, new on every committed upload; `None` from a server older than rocia-db 1.1.0 |
 
 It describes the **published** version, so an upload still in flight is
 `NOT_FOUND` here until its stream has been received in full.
+
+`version` names that published version. **Every committed upload changes it,
+identical bytes included**: it says "the same upload", not "the same content"
+— a document's version is the other way round. It is opaque, so compare it for
+equality and nothing else. A file stored before the server tracked versions
+reports the fixed value `"legacy"`, which no later upload can carry. A server
+older than 1.1.0 sends none, and `version` is `None`.
 
 ```rust,no_run
 use rociadb_sdk::RociaDbBuilder;

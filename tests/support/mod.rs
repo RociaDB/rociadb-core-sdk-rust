@@ -273,6 +273,10 @@ pub struct StoredFile {
     pub checksum: Vec<u8>,
     pub created_at: String,
     pub updated_at: String,
+    /// The published generation `Stat` reports as `version`: twenty digits,
+    /// like the real server's, and new on every committed upload, identical
+    /// bytes included.
+    pub version: String,
 }
 
 /// One applied write's idempotency marker, keyed exactly as the wire contract
@@ -384,6 +388,9 @@ struct State {
     /// Set by [`FakeServer::act_as_rocia_db_1_0`]: answer as a rocia-db 1.0
     /// server, which predates every field and RPC rocia-db 1.1.0 added.
     rocia_db_1_0: bool,
+    /// Generations handed out to committed uploads so far, across every file:
+    /// the next upload publishes generation `file_generations + 1`.
+    file_generations: u64,
 }
 
 /// The four service implementations, sharing one store.
@@ -2070,6 +2077,8 @@ impl FileService for FakeService {
         }
         let now = state.tick();
         state.register(&head.tenant_id);
+        state.file_generations += 1;
+        let version = format!("{:020}", state.file_generations);
         let files = state
             .files
             .entry((head.tenant_id.clone(), head.bucket.clone()))
@@ -2095,6 +2104,7 @@ impl FileService for FakeService {
                 checksum: head.checksum.clone(),
                 created_at,
                 updated_at,
+                version,
             },
         );
         state.mark_applied(marker);
@@ -2159,7 +2169,11 @@ impl FileService for FakeService {
             checksum: file.checksum.clone(),
             created_at: file.created_at.clone(),
             updated_at: file.updated_at.clone(),
-            version: String::new(),
+            version: if state.rocia_db_1_0 {
+                String::new()
+            } else {
+                file.version.clone()
+            },
         }))
     }
 
