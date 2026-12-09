@@ -87,10 +87,15 @@ prefixes. Do not edit generated output.
 
 ### API conventions
 
-- **Exactly one method per server operation.** Optional per-call parameters
-  travel in an options or input struct passed as the last argument — never in a
-  `_with_request_id` / `_with_node_binding` / `_as` sibling method. Pagination
-  stays positional (`limit: Option<u32>`, `cursor: Option<&str>`), and
+- **Exactly one method per server operation and per result shape.** Optional
+  per-call parameters travel in an options or input struct passed as the last
+  argument — never in a `_with_request_id` / `_with_node_binding` / `_as`
+  sibling method. A sibling method is allowed only when it returns another
+  shape (the `download_*` family, `get_document` / `get_document_versioned`,
+  `neighbors_out` / `neighbor_entries_out`) or carries options that a
+  paginated or streaming method has no slot left to take
+  (`download_file_range`); never for a plain setting. Pagination stays
+  positional (`limit: Option<u32>`, `cursor: Option<&str>`), and
   `tenant_id: &str` is the first argument of every tenant-scoped call.
 - **Every option and input struct is `#[non_exhaustive]`**, derives
   `Debug + Clone` (plus `PartialEq`/`Eq`/`Default` where the fields allow),

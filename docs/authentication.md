@@ -267,7 +267,7 @@ The two need different handling, and confusing them wastes retries:
   Retrying after a refresh will not help, because a fresh token carries the
   same scope. It happens in exactly two cases: a read-only client calling
   one of the 9 write RPCs, or an admin-scoped token (from `rocia-idp`'s
-  account-management API) calling *any* of the 24 RPCs, reads included. See
+  account-management API) calling *any* of the 27 RPCs, reads included. See
   [tenancy and authorization](tenancy.md).
 
 ## Driving authentication yourself

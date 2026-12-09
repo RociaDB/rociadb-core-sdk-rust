@@ -546,15 +546,26 @@ impl RociaDbError {
     /// [`crate::RociaDbClient::list_documents`],
     /// [`crate::RociaDbClient::query_documents`], or
     /// [`crate::RociaDbClient::search_documents`] just as it can on a
-    /// write. On [`crate::RociaDbClient::put_document`] and
+    /// write. On [`crate::RociaDbClient::put_document`],
+    /// [`crate::RociaDbClient::batch_put_documents`] and
     /// [`crate::RociaDbClient::delete_document`] it surfaces only after the
     /// server's own five internal retries are exhausted; every other write
     /// — [`crate::RociaDbClient::put_node`],
+    /// [`crate::RociaDbClient::delete_node`],
     /// [`crate::RociaDbClient::add_edge`],
     /// [`crate::RociaDbClient::delete_edge`],
     /// [`crate::RociaDbClient::upload_file`],
     /// [`crate::RociaDbClient::delete_file`] — has no such cushion and can
     /// return it on the very first conflict.
+    ///
+    /// Since rocia-db 1.1.0, an [`add_edge`](crate::RociaDbClient::add_edge)
+    /// on `tikv` holds a lock on both its endpoint nodes until it commits, so
+    /// that a concurrent [`delete_node`](crate::RociaDbClient::delete_node)
+    /// cannot leave an edge to a node that is gone: a `put_node` or
+    /// `delete_node` committed on either endpoint meanwhile fails the edge
+    /// write with `ABORTED`. The busier the node, the likelier — see
+    /// `docs/errors-and-retries.md` for retrying an
+    /// [`add_edges`](crate::RociaDbClient::add_edges) around one.
     ///
     /// The same code also covers a concurrent duplicate of a call carrying
     /// a `request_id` that is still in flight: the server cannot yet say

@@ -164,6 +164,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edge's JSON that the contract's `Neighbor` gained in 1.1.0 are read with
   `neighbor_entries_out` and `neighbor_entries_in` instead. Nothing to do for a
   caller.
+- **`ABORTED` has a new cause on a rocia-db 1.1.0 `tikv` backend, now
+  documented.** An `add_edge` locks both its endpoint nodes until it commits,
+  so a `put_node` or `delete_node` committed on either of them meanwhile fails
+  the edge write with `ABORTED` — likelier the busier the node. Replay an
+  `add_edges` around such a node under `RociaDbClient::retry`, with an explicit
+  `request_id` on every `EdgeInput`; see *Edges around a busy node* in
+  `docs/errors-and-retries.md`. `batch_put_documents`, like `put_document`,
+  gets the server's five internal retries before `ABORTED` surfaces.
+- **The one-method rule now reads "one method per operation and per result
+  shape".** The 1.1.0 additions that return another shape, or that a paginated
+  or streaming call has no slot left to take, are sibling methods —
+  `get_document_versioned`, `get_node_versioned`, `neighbor_entries_out`,
+  `neighbor_entries_in`, `download_file_range` — so every existing method keeps
+  its signature and its result type.
 - **The `.proto` now comes from
   [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)**, the public home of
   the server's gRPC contract (the server repository is private), instead of this

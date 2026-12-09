@@ -1,7 +1,7 @@
 # rociadb-sdk
 
 Rust client SDK for RociaDB's gRPC upstream services: documents, graph,
-files and tenants — 24 RPCs behind one typed, async client.
+files and tenants — 27 RPCs behind one typed, async client.
 
 The crate is a thin, typed wrapper around the generated gRPC clients. It
 handles connection setup, OAuth2 client-credentials authentication with
@@ -19,7 +19,9 @@ every call this crate made before 1.1.0 as it always did. What it does with the
 new ones is set out feature by feature in the guides; in short, it refuses an
 RPC it does not have with `UNIMPLEMENTED` and a comparison operator it does not
 know with `INVALID_ARGUMENT`, ignores every new setting on an RPC it does have
-without an error, and returns no version. A 1.1.0 release candidate has only
+without an error, and returns no version — the guides on
+[documents](docs/documents.md), [graph](docs/graph.md) and
+[files](docs/files.md) say which. A 1.1.0 release candidate has only
 part of the contract. A server older than 1.0.0 also leaves out what 1.0.0
 added — document ids on listings, and caller-supplied file dates.
 
@@ -162,9 +164,14 @@ task.
 
 ### One method per operation
 
-There is exactly one method per server operation. Everything optional
-travels in an options or input struct passed as the last argument — never in
-a `_with_request_id` / `_with_node_binding` / `_as` sibling method. Every
+There is exactly one method per server operation **and per result shape**.
+Everything optional travels in an options or input struct passed as the last
+argument — never in a `_with_request_id` / `_with_node_binding` / `_as`
+sibling method. A sibling exists only where the result has another shape —
+`get_document` and `get_document_versioned`, `neighbors_out` and
+`neighbor_entries_out`, the `download_*` family — or where a paginated or
+streaming call has no slot left for the options, as with
+`download_file_range`. Every
 such struct is `#[non_exhaustive]`, built with a `new` constructor plus
 chainable `with_*` setters, and exposes its fields for reading:
 
@@ -294,8 +301,8 @@ match client
 ```
 
 The full set is `is_unauthenticated`, `is_permission_denied`,
-`is_not_found`, `is_invalid_argument`, `is_already_exists` and
-`is_aborted`. See [errors and retries](docs/errors-and-retries.md).
+`is_not_found`, `is_invalid_argument`, `is_already_exists`,
+`is_version_mismatch` and `is_aborted`. See [errors and retries](docs/errors-and-retries.md).
 
 ### Retrying `ABORTED`
 

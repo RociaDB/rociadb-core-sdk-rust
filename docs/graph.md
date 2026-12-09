@@ -254,6 +254,13 @@ An item with `request_id: None` gets a fresh SDK-generated key, which is
 exactly what a replay cannot deduplicate. Set it explicitly on any batch
 that might have to be replayed.
 
+Around a busy node, one reason to replay is new in rocia-db 1.1.0: on the
+`tikv` backend an `add_edge` locks both its endpoint nodes until it commits,
+so a `put_node` or `delete_node` committed on either of them meanwhile fails
+it with `ABORTED`. See [edges around a busy
+node](errors-and-retries.md#edges-around-a-busy-node) for an `add_edges`
+replayed under `RociaDbClient::retry`.
+
 ## Neighbors
 
 `neighbors_out` / `neighbors_in` return one page of raw

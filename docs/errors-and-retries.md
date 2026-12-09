@@ -205,13 +205,15 @@ succeed moments later.
 **It is not limited to writes.** On the `tikv` storage backend a write
 conflict is only one of three causes — a lock held by a concurrent
 transaction and a region error are the other two — and both of those can
-surface on *any* call, reads included: `get_document`, `list_documents`,
-`query_documents`, `search_documents`, `list_collections` and
-`download_file` can all return it. A retry policy that wraps only mutating
+surface on *any* call, reads included: `get_document`,
+`batch_get_documents`, `list_documents`, `query_documents`,
+`search_documents`, `list_collections`, `download_file` and
+`download_file_range` can all return it. A retry policy that wraps only mutating
 calls will be caught out by one on a plain read.
 
-`put_document` and `delete_document` absorb transient conflicts with up to
-**5 internal server-side retries** before surfacing `ABORTED`. Every other
+`put_document`, `batch_put_documents` and `delete_document` absorb transient
+conflicts with up to **5 internal server-side retries** before surfacing
+`ABORTED`. Every other
 write — `put_node` / `put_nodes`, `delete_node`, `add_edge` / `add_edges`,
 `delete_edge`, `upload_file`, `delete_file` — and every read has no such cushion and can
 return it on the very first conflict. What the caller has to do is identical
@@ -245,6 +247,52 @@ of these `ABORTED`s masks a write that silently failed to happen.
 Space retries out under sustained contention rather than looping tightly —
 several minutes of `ABORTED` on a call whose deadline already expired
 client-side is expected there, not a sign of an outage.
+
+### Edges around a busy node
+
+Since rocia-db 1.1.0, an `add_edge` on the `tikv` backend holds a lock on
+**both its endpoint nodes** until it commits, so that a concurrent
+`delete_node` cannot leave an edge pointing at a node that is gone. A
+`put_node` or a `delete_node` committed on either endpoint in that window
+fails the edge write with `ABORTED`. The busier the node — a hub whose own
+properties are rewritten while edges are being added to it — the likelier
+that is, and an `add_edges` batch around such a node can meet it more than
+once.
+
+`add_edges` stops at the first error, so replay the whole batch under
+`RociaDbClient::retry` with an explicit `request_id` on every `EdgeInput`:
+each replay skips the edges that already landed and writes the rest.
+
+```rust,no_run
+# use rociadb_sdk::{EdgeInput, RetryPolicy, RociaDbBuilder};
+# use serde_json::json;
+# use std::time::Duration;
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+let policy = RetryPolicy::new()
+    .with_max_attempts(5)
+    .with_base_delay(Duration::from_millis(50));
+
+// Every key is minted once, outside the closure: a replay carries the same
+// ones, so the server recognizes the edges that already landed.
+let edges: Vec<EdgeInput> = ["user:ada", "user:linus", "user:grace"]
+    .into_iter()
+    .map(|user| {
+        EdgeInput::new(format!("member:{user}"), "team:core", user, "member", json!({}))
+            .with_request_id(format!("import-7:member:{user}"))
+    })
+    .collect();
+
+client
+    .retry(&policy, || {
+        let edges = edges.clone();
+        async { client.add_edges("tenant-1", "org", edges).await }
+    })
+    .await?;
+# Ok(())
+# }
+```
 
 ## `RetryPolicy` and `RociaDbClient::retry`
 

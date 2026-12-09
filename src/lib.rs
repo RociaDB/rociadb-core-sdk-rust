@@ -44,20 +44,32 @@
 //!
 //! # One method per operation
 //!
-//! There is exactly one method per server operation. Everything optional
-//! travels in an options or input struct passed as the last argument —
-//! never in a `_with_request_id` / `_with_node_binding` / `_as` sibling
-//! method:
+//! There is exactly one method per server operation **and per result
+//! shape**. Everything optional travels in an options or input struct passed
+//! as the last argument — never in a `_with_request_id` /
+//! `_with_node_binding` / `_as` sibling method. A sibling exists only where
+//! the result has another shape —
+//! [`get_document`](RociaDbClient::get_document) and
+//! [`get_document_versioned`](RociaDbClient::get_document_versioned),
+//! [`neighbors_out`](RociaDbClient::neighbors_out) and
+//! [`neighbor_entries_out`](RociaDbClient::neighbor_entries_out) — or where
+//! a paginated or streaming call has no slot left for the options, as with
+//! [`download_file_range`](RociaDbClient::download_file_range):
 //!
 //! - [`WriteOptions`] for a write whose only tunable is its idempotency
 //!   key, [`DocumentWriteOptions`] for a document write (which can also
-//!   bind a graph node), and [`FileUploadOptions`] /
+//!   bind a graph node and carry a [`WriteCondition`]), and
+//!   [`FileUploadOptions`] /
 //!   [`FileStreamUploadOptions`] for the two ergonomic upload paths. Each
 //!   is built with `new()` plus chainable `with_*` setters, and
 //!   [`WriteOptions`] documents — in one place — the idempotency key every
 //!   write generates when you do not supply one.
-//! - [`NodeInput`] and [`EdgeInput`] carry one node or edge to write, by
-//!   name rather than as a run of same-typed positional arguments.
+//! - [`NodeInput`], [`EdgeInput`] and [`DocumentInput`] carry one node, edge
+//!   or batch document to write, by name rather than as a run of same-typed
+//!   positional arguments.
+//! - [`NeighborOptions`] says which payloads a neighbor page carries, and
+//!   [`DownloadRange`] which bytes of a file a download serves, at which
+//!   version.
 //! - [`ShortestPathOptions`] carries the optional parts of a
 //!   [`shortest_path`](RociaDbClient::shortest_path) search: waypoints, a
 //!   label, a hop limit and a [`PathDirection`] — or a sequence of
