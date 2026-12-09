@@ -204,14 +204,15 @@
 //! the `.proto` files by prost and tonic, and is not covered by that
 //! promise. A routine prost or tonic upgrade can reshape those generated
 //! types without
-//! this SDK's own API changing. Four of them — [`CollectionInfo`],
-//! [`Neighbor`], [`UploadRequest`] and [`DownloadResponse`] — appear in public
-//! signatures and are re-exported at the crate root for that reason; depend on
-//! the re-exports: the `pb` module itself is private. Everything else the API
+//! this SDK's own API changing. Three of them — [`CollectionInfo`],
+//! [`UploadRequest`] and [`DownloadResponse`] — appear in public signatures and
+//! are re-exported at the crate root for that reason; depend on the
+//! re-exports: the `pb` module itself is private. Everything else the API
 //! hands back is a type this crate owns, including the [`FileMetadata`] that
 //! [`stat_file`](RociaDbClient::stat_file) returns — which is what lets its
 //! timestamps be [`FileTimestamp`]s rather than the bare strings the wire
-//! carries.
+//! carries — and [`Neighbor`], which was generated too up to 2.0.0 and is now
+//! held at the two fields it had then (its documentation says why).
 //!
 //! The same caveat covers the types re-exported straight from another crate so
 //! that configuring this one needs no extra direct dependency: [`Code`],
@@ -301,7 +302,7 @@ pub use document::{
 pub use error::{Result, RociaDbError};
 pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
 pub use graph::{
-    Edge, EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, PathStep,
+    Edge, EdgeInput, GraphPath, Neighbor, NeighborNode, NodeInput, PathDirection, PathStep,
     ShortestPathOptions,
 };
 /// Generated protobuf types that appear directly in a public method signature,
@@ -309,7 +310,7 @@ pub use graph::{
 /// private `pb` module. The stability caveat in the crate documentation applies
 /// to them: a prost or tonic upgrade can reshape these types without the SDK's
 /// own API changing.
-pub use pb::upstream::v1::{CollectionInfo, DownloadResponse, Neighbor, UploadRequest};
+pub use pb::upstream::v1::{CollectionInfo, DownloadResponse, UploadRequest};
 pub use retry::RetryPolicy;
 /// Re-exported so callers can hold the OAuth2 client secret, and read the
 /// tokens this crate hands back, in a type that redacts itself in `Debug`

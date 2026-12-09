@@ -48,13 +48,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The crate speaks the rocia-db 1.1.0-rc.2 contract**, a server release
-  candidate: `proto/upstream/v1/upstream.proto` is byte for byte the published
-  `proto/v1.1.0-rc.2/rocia.proto`, which adds the `ShortestPath` RPC, the
-  `PathDirection` enum and the `PathStep` message (`ShortestPathRequest.steps`)
-  to rocia-db 1.0.0 and changes nothing else. `proto/CONTRACT` reads
-  `1.1.0-rc.2`, and `scripts/check-proto.sh` accepts a pre-release version
-  there. Every existing call behaves as before, against any server.
+- **The crate speaks the rocia-db 1.1.0 contract**:
+  `proto/upstream/v1/upstream.proto` is byte for byte the published
+  `proto/v1.1.0/rocia.proto`. Over rocia-db 1.0.0 it adds the `ShortestPath`,
+  `DeleteNode`, `BatchGetDoc` and `BatchPutDoc` RPCs, conditional writes on
+  `PutDoc` and `PutNode`, a content version on `GetDoc`, `GetNode` and `Stat`,
+  the neighbor's and the edge's JSON on a neighbor read, byte ranges on
+  `Download` and the `GT`/`GTE`/`LT`/`LTE` query operators, and changes no
+  existing field. `proto/CONTRACT` reads `1.1.0`, and `scripts/check-proto.sh`
+  also accepts a release candidate's version there. Every existing call behaves
+  as before, against any server.
+- **`Neighbor` is now a type this crate owns**, instead of the generated
+  message re-exported. It is the 2.0.0 type exactly — the same two fields,
+  derives, `serde` shape and protobuf encoding — so code that builds one with a
+  struct literal or takes one apart with an exhaustive pattern still compiles.
+  It keeps those two fields for the whole 2.x line: the neighbor's and the
+  edge's JSON that the contract's `Neighbor` gained in 1.1.0 are read with
+  `neighbor_entries_out` and `neighbor_entries_in` instead. Nothing to do for a
+  caller.
 - **The `.proto` now comes from
   [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)**, the public home of
   the server's gRPC contract (the server repository is private), instead of this

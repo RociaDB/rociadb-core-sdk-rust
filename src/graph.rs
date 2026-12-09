@@ -4,18 +4,18 @@
 //!
 //! The types this module defines are re-exported at the crate root
 //! ([`crate::NodeInput`], [`crate::EdgeInput`], [`crate::Edge`],
-//! [`crate::NeighborNode`], [`crate::ShortestPathOptions`],
+//! [`crate::Neighbor`], [`crate::NeighborNode`], [`crate::ShortestPathOptions`],
 //! [`crate::PathDirection`], [`crate::PathStep`], [`crate::GraphPath`]), and
 //! the RPCs are inherent methods on [`RociaDbClient`].
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
     AddEdgeRequest, DeleteEdgeRequest, GetEdgeRequest, GetEdgeResponse, GetNodeRequest,
-    ListGraphsRequest, ListNodesRequest, NeighborsInRequest, NeighborsOutRequest,
-    PathDirection as WirePathDirection, PathStep as WirePathStep, PutNodeRequest,
-    ShortestPathRequest, ShortestPathResponse,
+    ListGraphsRequest, ListNodesRequest, Neighbor as WireNeighbor, NeighborsInRequest,
+    NeighborsOutRequest, PathDirection as WirePathDirection, PathStep as WirePathStep,
+    PutNodeRequest, ShortestPathRequest, ShortestPathResponse,
 };
 use crate::{
-    CONCURRENT_REQUESTS, DEFAULT_PAGE_SIZE, Neighbor, Page, Result, RociaDbClient, RociaDbError,
+    CONCURRENT_REQUESTS, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, RociaDbError,
     WriteOptions, non_empty, page_request,
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -36,6 +36,43 @@ use uuid::Uuid;
 /// the server's default `limits.max_page_size` (200), which a deployment may
 /// lower.
 const NEIGHBOR_PAGE_SIZE: u32 = 50;
+
+/// One graph neighbor: the node reached and the edge that reaches it.
+/// Returned by [`RociaDbClient::neighbors_out`] and
+/// [`RociaDbClient::neighbors_in`].
+///
+/// # Frozen at two fields
+///
+/// Up to 2.0.0 this was the message generated from the server contract,
+/// re-exported as is. The contract's `Neighbor` has since grown (rocia-db
+/// 1.1.0 adds the neighbor's and the edge's JSON, filled on request), and a
+/// type that grew with it would break every caller that builds one with a
+/// struct literal or takes one apart with an exhaustive pattern. So this type
+/// is the crate's own, with exactly the fields, derives and trait
+/// implementations the generated one had in 2.0.0 — the same `serde` shape
+/// and the same protobuf encoding included — and it keeps them for the whole
+/// 2.x line. The payloads the contract added are read with
+/// `neighbor_entries_out` and `neighbor_entries_in`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message, serde::Serialize, serde::Deserialize)]
+pub struct Neighbor {
+    /// Id of the neighboring node: the edge's `to` for an outgoing read, its
+    /// `from` for an incoming one.
+    #[prost(string, tag = "1")]
+    pub node_id: String,
+    /// Id of the edge connecting the queried node to `node_id`. Pass it to
+    /// [`RociaDbClient::get_edge`] to read the edge's own properties.
+    #[prost(string, tag = "2")]
+    pub edge_id: String,
+}
+
+/// Map a neighbor off the wire to the frozen public [`Neighbor`], dropping
+/// the payloads only [`RociaDbClient::neighbor_entries_out`] asks for.
+fn neighbor_from_wire(neighbor: WireNeighbor) -> Neighbor {
+    Neighbor {
+        node_id: neighbor.node_id,
+        edge_id: neighbor.edge_id,
+    }
+}
 
 /// A graph neighbor together with its decoded node payload.
 #[non_exhaustive]
@@ -492,6 +529,7 @@ fn build_put_node_request(tenant_id: &str, graph: &str, node: NodeInput) -> Resu
         node_id: node.node_id,
         json,
         request_id: node.request_id.unwrap_or_else(default_put_node_request_id),
+        condition: None,
     })
 }
 
@@ -820,6 +858,7 @@ impl RociaDbClient {
             request_id: options
                 .request_id
                 .unwrap_or_else(default_put_node_request_id),
+            condition: None,
         };
         self.unary("failed to upsert node", request, |request| {
             let mut upstream = self.upstream_graph.clone();
@@ -1047,6 +1086,8 @@ impl RociaDbClient {
             from: from.to_string(),
             label: label.to_string(),
             page: page_request(limit, cursor)?,
+            include_nodes: false,
+            include_edges: false,
         };
         let response = self
             .unary("failed to get outgoing neighbors", request, |request| {
@@ -1055,7 +1096,11 @@ impl RociaDbClient {
             })
             .await?;
         Ok(Page {
-            items: response.neighbors,
+            items: response
+                .neighbors
+                .into_iter()
+                .map(neighbor_from_wire)
+                .collect(),
             next_cursor: response.page.and_then(|page| non_empty(page.next_cursor)),
         })
     }
@@ -1093,6 +1138,8 @@ impl RociaDbClient {
             to: to.to_string(),
             label: label.to_string(),
             page: page_request(limit, cursor)?,
+            include_nodes: false,
+            include_edges: false,
         };
         let response = self
             .unary("failed to get incoming neighbors", request, |request| {
@@ -1101,7 +1148,11 @@ impl RociaDbClient {
             })
             .await?;
         Ok(Page {
-            items: response.neighbors,
+            items: response
+                .neighbors
+                .into_iter()
+                .map(neighbor_from_wire)
+                .collect(),
             next_cursor: response.page.and_then(|page| non_empty(page.next_cursor)),
         })
     }

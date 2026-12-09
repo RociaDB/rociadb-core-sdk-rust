@@ -381,6 +381,9 @@ struct State {
     /// Set by [`FakeServer::ignore_path_steps`], after which `ShortestPath`
     /// answers as a server that does not know `steps`: as if there were none.
     ignore_path_steps: bool,
+    /// Set by [`FakeServer::act_as_rocia_db_1_0`]: answer as a rocia-db 1.0
+    /// server, which predates every field and RPC rocia-db 1.1.0 added.
+    rocia_db_1_0: bool,
 }
 
 /// The four service implementations, sharing one store.
@@ -644,6 +647,19 @@ impl FakeServer {
     /// with its steps: they did reach the server, which is the point.
     pub fn ignore_path_steps(&self) {
         self.lock().ignore_path_steps = true;
+    }
+
+    /// From now on, answer as a rocia-db 1.0 server would to a client of the
+    /// 1.1.0 contract: `DeleteNode`, `BatchGetDoc` and `BatchPutDoc` are
+    /// `UNIMPLEMENTED`; the four comparison operators are `INVALID_ARGUMENT`;
+    /// every `version` comes back empty; and the request fields 1.1.0 added —
+    /// write conditions, download ranges, neighbor payload flags — are
+    /// ignored, as prost skips a field number it does not know.
+    ///
+    /// Lasts for the rest of the test. It is what lets a test check the
+    /// documented older-server behaviour, which no 1.1 server can show.
+    pub fn act_as_rocia_db_1_0(&self) {
+        self.lock().rocia_db_1_0 = true;
     }
 
     /// Reject the next `Upload` with `code` without reading its request stream.
@@ -934,6 +950,8 @@ impl State {
                                     edge.from.clone()
                                 },
                                 edge_id: edge_id.clone(),
+                                node_json: None,
+                                edge_json: None,
                             },
                         )
                     })
@@ -1056,6 +1074,12 @@ fn matches_filter(document: &Value, filter: &pb::QueryFilter) -> Result<bool, St
         pb::QueryOperator::Unspecified => {
             return Err(invalid_argument("query operator must be specified"));
         }
+        pb::QueryOperator::Gt
+        | pb::QueryOperator::Gte
+        | pb::QueryOperator::Lt
+        | pb::QueryOperator::Lte => {
+            return Err(Status::unimplemented("comparison operators"));
+        }
     })
 }
 
@@ -1100,7 +1124,10 @@ impl DocumentService for FakeService {
             .and_then(|collection| collection.get(&request.id))
             .cloned()
             .ok_or_else(|| not_found(format!("document {} not found", request.id)))?;
-        Ok(Response::new(pb::GetDocResponse { json }))
+        Ok(Response::new(pb::GetDocResponse {
+            json,
+            version: String::new(),
+        }))
     }
 
     async fn delete_doc(
@@ -1274,6 +1301,22 @@ impl DocumentService for FakeService {
             page: page_response(next_cursor),
         }))
     }
+
+    async fn batch_get_doc(
+        &self,
+        request: Request<pb::BatchGetDocRequest>,
+    ) -> Result<Response<pb::BatchGetDocResponse>, Status> {
+        self.enter_unary("BatchGetDoc", &request).await?;
+        Err(Status::unimplemented("BatchGetDoc"))
+    }
+
+    async fn batch_put_doc(
+        &self,
+        request: Request<pb::BatchPutDocRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.enter_unary("BatchPutDoc", &request).await?;
+        Err(Status::unimplemented("BatchPutDoc"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1317,7 +1360,10 @@ impl GraphService for FakeService {
             .and_then(|graph| graph.get(&request.node_id))
             .cloned()
             .ok_or_else(|| not_found(format!("node {} not found", request.node_id)))?;
-        Ok(Response::new(pb::GetNodeResponse { json }))
+        Ok(Response::new(pb::GetNodeResponse {
+            json,
+            version: String::new(),
+        }))
     }
 
     async fn add_edge(&self, request: Request<pb::AddEdgeRequest>) -> Result<Response<()>, Status> {
@@ -1500,6 +1546,14 @@ impl GraphService for FakeService {
             node_ids,
             page: page_response(next_cursor),
         }))
+    }
+
+    async fn delete_node(
+        &self,
+        request: Request<pb::DeleteNodeRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.enter_unary("DeleteNode", &request).await?;
+        Err(Status::unimplemented("DeleteNode"))
     }
 
     async fn shortest_path(
@@ -2018,6 +2072,7 @@ impl FileService for FakeService {
             checksum: file.checksum.clone(),
             created_at: file.created_at.clone(),
             updated_at: file.updated_at.clone(),
+            version: String::new(),
         }))
     }
 

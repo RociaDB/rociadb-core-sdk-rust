@@ -298,6 +298,7 @@ fn build_put_doc_request<T: Serialize + ?Sized>(
         id: document_id.to_string(),
         json,
         request_id,
+        condition: None,
     })
 }
 
@@ -349,6 +350,7 @@ fn build_node_binding_request(
         node_id: format!("{}:{}", binding.label, document_id),
         json,
         request_id,
+        condition: None,
     })
 }
 

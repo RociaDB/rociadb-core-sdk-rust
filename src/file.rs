@@ -1253,6 +1253,9 @@ impl RociaDbClient {
             tenant_id: tenant_id.to_string(),
             bucket: bucket.to_string(),
             file_id: file_id.to_string(),
+            offset: 0,
+            length: None,
+            if_version: None,
         };
         // `server_streaming` rather than `unary`: the same refresh-and-retry,
         // deliberately without the per-RPC deadline. See its documentation for
@@ -3683,6 +3686,7 @@ mod tests {
             checksum: vec![7u8; CHECKSUM_LEN],
             created_at: "2024-01-01T00:00:00Z".to_string(),
             updated_at: "2024-03-01T12:30:45.5+02:00".to_string(),
+            version: String::new(),
         });
         assert_eq!(metadata.size_bytes, 4096);
         assert_eq!(metadata.content_type, "text/csv");
