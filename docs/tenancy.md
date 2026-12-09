@@ -10,8 +10,8 @@ not protect it.
 
 ## The two token scopes
 
-- **read-only** — gets `PERMISSION_DENIED` on the 7 write RPCs:
-  `put_document`, `delete_document`, `put_node` / `put_nodes`,
+- **read-only** — gets `PERMISSION_DENIED` on the 8 write RPCs:
+  `put_document`, `delete_document`, `put_node` / `put_nodes`, `delete_node`,
   `add_edge` / `add_edges`, `delete_edge`, the uploads
   (`upload_file` / `upload_file_chunked` / `upload_file_stream`) and
   `delete_file`. Every read method — documents, graph, files, tenants —
@@ -63,7 +63,7 @@ same cause as everywhere else.
 
 ### The registry is a side effect of writes
 
-**A tenant id appears here only after one of the 7 write calls has actually
+**A tenant id appears here only after one of the 8 write calls has actually
 committed data under it**, never before. A tenant that has only ever been
 read from does not show up: there is nothing to list for it. Registration
 also follows the write rather than preceding it, so a call rejected before

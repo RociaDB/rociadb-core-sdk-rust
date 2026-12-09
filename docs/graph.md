@@ -49,6 +49,42 @@ Like a document write, `put_node` replaces the node's properties outright
 rather than merging them. The server requires the payload to be a JSON
 **object** — never a scalar or an array.
 
+### Deleting a node
+
+```rust,no_run
+use rociadb_sdk::WriteOptions;
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+client
+    .delete_node("tenant-1", "catalog", "product:sku-1", WriteOptions::new())
+    .await?;
+# Ok(())
+# }
+```
+
+`delete_node` takes **every edge that touches the node** with it —
+outgoing, incoming and self-loops — in the same atomic write. The server
+refuses an edge to a missing node, so it leaves none dangling either:
+afterwards `get_node` is `NOT_FOUND`, `list_nodes` no longer names the node,
+and no neighbor read leads to it. A node written again under the same id
+starts with no edges.
+
+The cost follows the node's **degree**, not the size of the graph: three keys
+per edge, all in one transaction. For a node with a great many edges, delete
+them in batches with `delete_edge` first if one large write matters to you.
+
+Like every delete on this API it is **idempotent**: an absent node succeeds,
+so a replay after a lost response is not reported as a failure, and neither is
+a wrong `node_id`. Read the node first with `get_node` when you need to know
+whether it existed. On a deployment of several instances, another instance can
+still serve the node from its cache until the server's invalidation message
+reaches it.
+
+`delete_node` needs **rocia-db 1.1.0** or later; an older server answers
+`UNIMPLEMENTED`.
+
 ## Edges
 
 ```rust,no_run

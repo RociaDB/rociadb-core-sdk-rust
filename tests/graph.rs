@@ -1,6 +1,6 @@
 //! Graph RPCs against the in-process server: node and edge round trips, the
 //! `(from, label, to)` uniqueness rule, the endpoint-existence rule,
-//! idempotent edge deletes, neighbor pagination in both directions, the two
+//! idempotent edge deletes, the node delete and its edge cascade, neighbor pagination in both directions, the two
 //! batch helpers, both shapes of neighbor-node read — the paged
 //! `neighbor_nodes_*` and the unbounded `get_*_neighbor_nodes` — and
 //! `shortest_path`, by steps too, through the same scenarios the server's own
@@ -273,6 +273,129 @@ async fn delete_edge_is_idempotent() {
             .expect_err("the deleted edge must be gone")
             .is_not_found()
     );
+}
+
+#[tokio::test]
+async fn delete_node_removes_the_node_and_every_edge_touching_it() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    for node_id in ["a", "b", "c"] {
+        client
+            .put_node(TENANT, GRAPH, node_id, &json!({}), WriteOptions::new())
+            .await
+            .expect("the nodes must exist first");
+    }
+    client
+        .add_edges(
+            TENANT,
+            GRAPH,
+            [
+                EdgeInput::new("e-ab", "a", "b", "knows", json!({})),
+                EdgeInput::new("e-ca", "c", "a", "knows", json!({})),
+                EdgeInput::new("e-aa", "a", "a", "knows", json!({})),
+                EdgeInput::new("e-bc", "b", "c", "knows", json!({})),
+            ],
+        )
+        .await
+        .expect("the edge writes must succeed");
+
+    client
+        .delete_node(TENANT, GRAPH, "a", WriteOptions::new())
+        .await
+        .expect("deleting a node with edges must succeed");
+
+    let error = client
+        .get_node::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect_err("the deleted node must be gone");
+    assert!(error.is_not_found(), "got: {error}");
+    for edge_id in ["e-ab", "e-ca", "e-aa"] {
+        let error = client
+            .get_edge::<Value>(TENANT, GRAPH, edge_id)
+            .await
+            .expect_err("an edge touching the deleted node must be gone");
+        assert!(error.is_not_found(), "{edge_id}: got: {error}");
+    }
+    client
+        .get_edge::<Value>(TENANT, GRAPH, "e-bc")
+        .await
+        .expect("an edge that does not touch the deleted node must stay");
+
+    let into_a = client
+        .neighbors_out(TENANT, GRAPH, "c", "knows", None, None)
+        .await
+        .expect("the neighbor read must succeed");
+    assert!(
+        into_a.items.is_empty(),
+        "no neighbor read may lead to the deleted node: {:?}",
+        into_a.items
+    );
+    let from_a = client
+        .neighbors_in(TENANT, GRAPH, "b", "knows", None, None)
+        .await
+        .expect("the neighbor read must succeed");
+    assert!(from_a.items.is_empty(), "got: {:?}", from_a.items);
+
+    let nodes = client
+        .list_nodes(TENANT, GRAPH, None, None)
+        .await
+        .expect("the node listing must succeed");
+    assert_eq!(nodes.items, vec!["b".to_string(), "c".to_string()]);
+}
+
+#[tokio::test]
+async fn delete_node_of_an_absent_node_succeeds() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .delete_node(TENANT, GRAPH, "never", WriteOptions::new())
+        .await
+        .expect("deleting a node that never existed must succeed");
+}
+
+#[tokio::test]
+async fn delete_node_sends_the_given_request_id_or_a_delete_node_prefixed_one() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .delete_node(
+            TENANT,
+            GRAPH,
+            "a",
+            WriteOptions::new().with_request_id("delete-a-once"),
+        )
+        .await
+        .expect("the delete must succeed");
+    client
+        .delete_node(TENANT, GRAPH, "b", WriteOptions::new())
+        .await
+        .expect("the delete must succeed");
+
+    let calls = server.calls_for("DeleteNode");
+    assert_eq!(calls.len(), 2, "got: {calls:?}");
+    assert_eq!(calls[0].str_field("node_id"), "a");
+    assert_eq!(calls[0].request_id.as_deref(), Some("delete-a-once"));
+    assert_eq!(calls[1].str_field("node_id"), "b");
+    let generated = calls[1].request_id.as_deref().unwrap_or_default();
+    let uuid = generated
+        .strip_prefix("delete_node:")
+        .unwrap_or_else(|| panic!("the default key must be delete_node:<uuid>, got {generated:?}"));
+    assert!(
+        uuid::Uuid::parse_str(uuid).is_ok(),
+        "the default key must end in a UUID, got {generated:?}"
+    );
+}
+
+#[tokio::test]
+async fn delete_node_against_rocia_db_1_0_is_unimplemented() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    let error = client
+        .delete_node(TENANT, GRAPH, "a", WriteOptions::new())
+        .await
+        .expect_err("a 1.0 server has no DeleteNode");
+    assert_eq!(error.code(), Some(Code::Unimplemented), "got: {error}");
 }
 
 #[tokio::test]

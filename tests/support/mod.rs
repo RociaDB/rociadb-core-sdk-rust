@@ -1553,7 +1553,31 @@ impl GraphService for FakeService {
         request: Request<pb::DeleteNodeRequest>,
     ) -> Result<Response<()>, Status> {
         self.enter_unary("DeleteNode", &request).await?;
-        Err(Status::unimplemented("DeleteNode"))
+        let request = request.into_inner();
+        let marker = request_marker(
+            &request.request_id,
+            "DeleteNode",
+            (&request.tenant_id, &request.graph, &request.node_id),
+        );
+        let mut state = self.lock();
+        if state.rocia_db_1_0 {
+            return Err(Status::unimplemented("DeleteNode"));
+        }
+        if state.absorbs_replay(&marker) {
+            return Ok(Response::new(()));
+        }
+        state.register(&request.tenant_id);
+        let key = (request.tenant_id, request.graph);
+        // The cascade: the node and every edge with it at either end, in one
+        // step under the lock. Idempotent, like every delete on this API.
+        if let Some(graph) = state.nodes.get_mut(&key) {
+            graph.remove(&request.node_id);
+        }
+        if let Some(graph) = state.edges.get_mut(&key) {
+            graph.retain(|_, edge| edge.from != request.node_id && edge.to != request.node_id);
+        }
+        state.mark_applied(marker);
+        Ok(Response::new(()))
     }
 
     async fn shortest_path(

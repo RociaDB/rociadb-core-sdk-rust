@@ -169,7 +169,7 @@ such struct is `#[non_exhaustive]`, built with a `new` constructor plus
 chainable `with_*` setters, and exposes its fields for reading:
 
 - `WriteOptions` for a write whose only tunable is its idempotency key:
-  `delete_document`, `put_node`, `delete_edge`, `delete_file`.
+  `delete_document`, `put_node`, `delete_node`, `delete_edge`, `delete_file`.
 - `DocumentWriteOptions` for `put_document`, which can also bind a graph
   node (`with_node_binding(NodeBinding::new(label, graph))`).
 - `FileUploadOptions` and `FileStreamUploadOptions` for the two ergonomic

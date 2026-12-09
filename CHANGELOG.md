@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.1.0-rc.2 or later**: an older server drops them without an error and
   answers the plain shortest path over every label. See *Paths of a given
   shape* in `docs/graph.md`.
+- **`RociaDbClient::delete_node`**, for the server's new `DeleteNode` RPC:
+  `delete_node(tenant_id, graph, node_id, WriteOptions)` deletes a node and,
+  in the same atomic write, every edge that touches it — outgoing, incoming and
+  self-loops. Its cost follows the node's degree. Deleting an absent node
+  succeeds, like `delete_edge`. The default idempotency key is
+  `delete_node:<uuid>`. A server older than rocia-db 1.1.0 does not have the RPC
+  and answers `UNIMPLEMENTED`. See *Deleting a node* in `docs/graph.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not

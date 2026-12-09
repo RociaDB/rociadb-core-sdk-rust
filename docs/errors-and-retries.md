@@ -208,8 +208,8 @@ calls will be caught out by one on a plain read.
 
 `put_document` and `delete_document` absorb transient conflicts with up to
 **5 internal server-side retries** before surfacing `ABORTED`. Every other
-write — `put_node` / `put_nodes`, `add_edge` / `add_edges`, `delete_edge`,
-`upload_file`, `delete_file` — and every read has no such cushion and can
+write — `put_node` / `put_nodes`, `delete_node`, `add_edge` / `add_edges`,
+`delete_edge`, `upload_file`, `delete_file` — and every read has no such cushion and can
 return it on the very first conflict. What the caller has to do is identical
 either way; the internal retries only raise how much contention it takes to
 see one.

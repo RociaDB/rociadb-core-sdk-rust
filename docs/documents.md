@@ -46,8 +46,8 @@ patch operation to fall back on — read the existing document with
 complete result back.
 
 `delete_document` is **idempotent**: deleting an id that does not exist
-succeeds rather than returning `NOT_FOUND`, and so do `delete_edge` and
-`delete_file`. No deletion in this API reports a missing target, so a caller
+succeeds rather than returning `NOT_FOUND`, and so do `delete_node`,
+`delete_edge` and `delete_file`. No deletion in this API reports a missing target, so a caller
 who got `collection` or `document_id` wrong is not told so. Read the
 document first when you need to know whether it was there.
 

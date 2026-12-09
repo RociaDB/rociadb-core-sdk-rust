@@ -9,10 +9,10 @@
 //! the RPCs are inherent methods on [`RociaDbClient`].
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
-    AddEdgeRequest, DeleteEdgeRequest, GetEdgeRequest, GetEdgeResponse, GetNodeRequest,
-    ListGraphsRequest, ListNodesRequest, Neighbor as WireNeighbor, NeighborsInRequest,
-    NeighborsOutRequest, PathDirection as WirePathDirection, PathStep as WirePathStep,
-    PutNodeRequest, ShortestPathRequest, ShortestPathResponse,
+    AddEdgeRequest, DeleteEdgeRequest, DeleteNodeRequest, GetEdgeRequest, GetEdgeResponse,
+    GetNodeRequest, ListGraphsRequest, ListNodesRequest, Neighbor as WireNeighbor,
+    NeighborsInRequest, NeighborsOutRequest, PathDirection as WirePathDirection,
+    PathStep as WirePathStep, PutNodeRequest, ShortestPathRequest, ShortestPathResponse,
 };
 use crate::{
     CONCURRENT_REQUESTS, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, RociaDbError,
@@ -1048,6 +1048,70 @@ impl RociaDbClient {
         self.unary("failed to delete edge", request, |request| {
             let mut upstream = self.upstream_graph.clone();
             async move { upstream.delete_edge(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Delete one node, and with it every edge that touches it.
+    ///
+    /// **The edges go too**, in the same atomic write: outgoing, incoming and
+    /// self-loops, each with its adjacency entries on both sides. The server
+    /// refuses an edge to a node that does not exist (see
+    /// [`RociaDbClient::add_edge`]), so it leaves none behind either. Once
+    /// this returns, [`RociaDbClient::get_node`] answers `NOT_FOUND`,
+    /// [`RociaDbClient::list_nodes`] no longer names the node, and no
+    /// [`RociaDbClient::neighbors_out`] or [`RociaDbClient::neighbors_in`]
+    /// leads to it. A node written again later under the same `node_id`
+    /// starts with no edges.
+    ///
+    /// **The cost follows the node's degree**, not the size of the graph: the
+    /// server removes three keys per edge, all in one transaction. A node
+    /// with a great many edges therefore makes one large write; when that
+    /// matters, remove its edges in batches with
+    /// [`RociaDbClient::delete_edge`] first.
+    ///
+    /// **Idempotent**: deleting a `node_id` that does not exist succeeds
+    /// rather than returning `NOT_FOUND`, like
+    /// [`RociaDbClient::delete_edge`], so a replay of a delete that already
+    /// landed is not reported as a failure. Read the node first, with
+    /// [`RociaDbClient::get_node`], when you need to know whether it existed.
+    /// The server drops the node from its cache before answering. On a
+    /// deployment of several instances the others learn of it through the
+    /// server's invalidation bus, so a [`RociaDbClient::get_node`] that
+    /// another instance serves can still return the node until that message
+    /// arrives.
+    ///
+    /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC
+    /// and answers `UNIMPLEMENTED`.
+    ///
+    /// See the [idempotency key
+    /// defaults](WriteOptions#idempotency-key-defaults) for the key used
+    /// when [`WriteOptions::request_id`] is unset.
+    pub async fn delete_node(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        node_id: &str,
+        options: WriteOptions,
+    ) -> Result<()> {
+        debug!(
+            tenant_id = tenant_id,
+            graph = graph,
+            node_id = node_id,
+            "deleting graph node and its edges"
+        );
+        let request = DeleteNodeRequest {
+            tenant_id: tenant_id.to_string(),
+            graph: graph.to_string(),
+            node_id: node_id.to_string(),
+            request_id: options
+                .request_id
+                .unwrap_or_else(|| format!("delete_node:{}", Uuid::new_v4())),
+        };
+        self.unary("failed to delete node", request, |request| {
+            let mut upstream = self.upstream_graph.clone();
+            async move { upstream.delete_node(request).await }
         })
         .await?;
         Ok(())

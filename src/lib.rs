@@ -545,7 +545,8 @@ pub struct Page<T> {
 
 /// Per-call options for a write whose only tunable is its idempotency key:
 /// [`RociaDbClient::delete_document`], [`RociaDbClient::put_node`],
-/// [`RociaDbClient::delete_edge`] and [`RociaDbClient::delete_file`].
+/// [`RociaDbClient::delete_node`], [`RociaDbClient::delete_edge`] and
+/// [`RociaDbClient::delete_file`].
 ///
 /// A document write takes [`DocumentWriteOptions`] (a graph node binding on
 /// top of the key) and the two ergonomic uploads take
@@ -571,6 +572,7 @@ pub struct Page<T> {
 /// | [`put_document`](RociaDbClient::put_document) | `put_document:{collection}:<uuid>` |
 /// | [`delete_document`](RociaDbClient::delete_document) | `delete_document:{collection}:<uuid>` |
 /// | [`put_node`](RociaDbClient::put_node), [`put_nodes`](RociaDbClient::put_nodes) | `put_node:<uuid>` |
+/// | [`delete_node`](RociaDbClient::delete_node) | `delete_node:<uuid>` |
 /// | [`add_edge`](RociaDbClient::add_edge), [`add_edges`](RociaDbClient::add_edges) | `add_edge:<uuid>` |
 /// | [`delete_edge`](RociaDbClient::delete_edge) | `delete_edge:<uuid>` |
 /// | [`upload_file`](RociaDbClient::upload_file), [`upload_file_chunked`](RociaDbClient::upload_file_chunked) | `upload_file:<uuid>` |
