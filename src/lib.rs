@@ -303,8 +303,8 @@ pub use document::{
 pub use error::{Result, RociaDbError};
 pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
 pub use graph::{
-    Edge, EdgeInput, GraphPath, Neighbor, NeighborNode, NodeInput, PathDirection, PathStep,
-    ShortestPathOptions,
+    Edge, EdgeInput, GraphPath, Neighbor, NeighborEntry, NeighborNode, NeighborOptions, NodeInput,
+    PathDirection, PathStep, ShortestPathOptions,
 };
 /// Generated protobuf types that appear directly in a public method signature,
 /// re-exported here so callers can name them without depending on the crate's
@@ -1088,6 +1088,9 @@ impl RociaDbBuilder {
     /// - a [`batch_get_documents`](RociaDbClient::batch_get_documents) whose
     ///   documents add up past it — up to a hundred of them at the server's
     ///   default limit;
+    /// - a page of [`neighbor_entries_out`](RociaDbClient::neighbor_entries_out)
+    ///   or [`neighbor_entries_in`](RociaDbClient::neighbor_entries_in) whose
+    ///   node or edge payloads add up past it;
     /// - a server whose download chunks are larger than 4 MiB. The wire
     ///   contract makes no promise about that slicing (see
     ///   [`DownloadResponse`]), so a deployment is free to choose it.

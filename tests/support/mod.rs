@@ -669,6 +669,19 @@ impl FakeServer {
         self.lock().rocia_db_1_0 = true;
     }
 
+    /// Remove a node and leave its edges in place, as a server older than
+    /// the cascade of `DeleteNode` could: what remains are orphan edges,
+    /// whose neighbor rocia-db 1.1.0 lists without a node payload.
+    pub fn remove_node_leaving_its_edges(&self, tenant: &str, graph: &str, node_id: &str) {
+        if let Some(nodes) = self
+            .lock()
+            .nodes
+            .get_mut(&(tenant.to_string(), graph.to_string()))
+        {
+            nodes.remove(node_id);
+        }
+    }
+
     /// Reject the next `Upload` with `code` without reading its request stream.
     ///
     /// Every other scripted upload failure arrives only after the handler has
@@ -1055,6 +1068,11 @@ impl State {
 
     /// Neighbors of `node_id` over `label`, keyed by edge id — which is also
     /// the pagination order, since the edges are held in a `BTreeMap`.
+    ///
+    /// `include_nodes` and `include_edges` fill the payloads as rocia-db 1.1.0
+    /// does, from the same locked state as the page: the neighbor's stored
+    /// node JSON — `None` for an orphan edge, whose node is gone — and the
+    /// edge's own properties. A 1.0 server never fills them.
     fn neighbors(
         &self,
         tenant_id: &str,
@@ -1062,9 +1080,14 @@ impl State {
         node_id: &str,
         label: &str,
         outgoing: bool,
+        (include_nodes, include_edges): (bool, bool),
     ) -> Vec<(String, pb::Neighbor)> {
+        let key = (tenant_id.to_string(), graph.to_string());
+        let include_nodes = include_nodes && !self.rocia_db_1_0;
+        let include_edges = include_edges && !self.rocia_db_1_0;
+        let nodes = self.nodes.get(&key);
         self.edges
-            .get(&(tenant_id.to_string(), graph.to_string()))
+            .get(&key)
             .map(|edges| {
                 edges
                     .iter()
@@ -1077,17 +1100,17 @@ impl State {
                             }
                     })
                     .map(|(edge_id, edge)| {
+                        let neighbor = if outgoing { &edge.to } else { &edge.from };
                         (
                             edge_id.clone(),
                             pb::Neighbor {
-                                node_id: if outgoing {
-                                    edge.to.clone()
-                                } else {
-                                    edge.from.clone()
-                                },
+                                node_id: neighbor.clone(),
                                 edge_id: edge_id.clone(),
-                                node_json: None,
-                                edge_json: None,
+                                node_json: nodes
+                                    .and_then(|nodes| nodes.get(neighbor))
+                                    .filter(|_| include_nodes)
+                                    .cloned(),
+                                edge_json: include_edges.then(|| edge.json.clone()),
                             },
                         )
                     })
@@ -1775,6 +1798,7 @@ impl GraphService for FakeService {
             &request.from,
             &request.label,
             true,
+            (request.include_nodes, request.include_edges),
         );
         let (neighbors, next_cursor) = paginate(neighbors, request.page)?;
         Ok(Response::new(pb::NeighborsOutResponse {
@@ -1796,6 +1820,7 @@ impl GraphService for FakeService {
             &request.to,
             &request.label,
             false,
+            (request.include_nodes, request.include_edges),
         );
         let (neighbors, next_cursor) = paginate(neighbors, request.page)?;
         Ok(Response::new(pb::NeighborsInResponse {

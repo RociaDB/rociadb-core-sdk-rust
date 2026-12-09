@@ -101,6 +101,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any call; the server's own limits (100 documents, 8 MiB by default) are its to
   enforce. A server older than rocia-db 1.1.0 answers `UNIMPLEMENTED`. See
   *Batches of documents* in `docs/documents.md`.
+- **Neighbors with their payloads: `neighbor_entries_out` and
+  `neighbor_entries_in`**, for the `include_nodes` / `include_edges` flags the
+  1.1.0 contract adds to `NeighborsOut` and `NeighborsIn`. They take the
+  `neighbors_*` arguments plus a `NeighborOptions` (`with_include_nodes`,
+  `with_include_edges`) and return a `Page<NeighborEntry>`: `node_id`,
+  `edge_id`, and the raw `node_json` / `edge_json` asked for, decoded with
+  `NeighborEntry::node::<T>()` and `NeighborEntry::edge::<T>()`. One call per
+  page, read on one state of the store and not through the `GetNode` cache,
+  instead of the 1 + N calls of `neighbor_nodes_*`, which are unchanged. A
+  `None` payload was not asked for, comes from a server older than rocia-db
+  1.1.0 (which ignores the flags), or — for a node — belongs to an orphan
+  edge. The whole page, payloads included, must fit in
+  `max_decoding_message_size`, or the call fails with `OUT_OF_RANGE`.
+  `neighbors_out` / `neighbors_in` and `Neighbor` are unchanged. See
+  *Neighbors with their payloads* in `docs/graph.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not

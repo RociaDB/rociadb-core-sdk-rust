@@ -53,7 +53,8 @@ const NEIGHBOR_PAGE_SIZE: u32 = 50;
 /// implementations the generated one had in 2.0.0 — the same `serde` shape
 /// and the same protobuf encoding included — and it keeps them for the whole
 /// 2.x line. The payloads the contract added are read with
-/// `neighbor_entries_out` and `neighbor_entries_in`.
+/// [`RociaDbClient::neighbor_entries_out`] and
+/// [`RociaDbClient::neighbor_entries_in`], which return a [`NeighborEntry`].
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message, serde::Serialize, serde::Deserialize)]
 pub struct Neighbor {
     /// Id of the neighboring node: the edge's `to` for an outgoing read, its
@@ -72,6 +73,117 @@ fn neighbor_from_wire(neighbor: WireNeighbor) -> Neighbor {
     Neighbor {
         node_id: neighbor.node_id,
         edge_id: neighbor.edge_id,
+    }
+}
+
+/// Which payloads [`RociaDbClient::neighbor_entries_out`] and
+/// [`RociaDbClient::neighbor_entries_in`] ask the server to carry with each
+/// neighbor. Both are off by default, which reads ids alone — the same answer
+/// [`RociaDbClient::neighbors_out`] gets.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeighborOptions {
+    /// Carry each neighbor's node JSON, the one [`RociaDbClient::get_node`]
+    /// returns, in [`NeighborEntry::node_json`].
+    pub include_nodes: bool,
+    /// Carry each connecting edge's own properties, the ones
+    /// [`RociaDbClient::get_edge`] returns as [`Edge::value`], in
+    /// [`NeighborEntry::edge_json`].
+    pub include_edges: bool,
+}
+
+impl NeighborOptions {
+    /// Options asking for no payload: ids alone.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask for (or stop asking for) each neighbor's node JSON.
+    pub fn with_include_nodes(mut self, include_nodes: bool) -> Self {
+        self.include_nodes = include_nodes;
+        self
+    }
+
+    /// Ask for (or stop asking for) each connecting edge's properties.
+    pub fn with_include_edges(mut self, include_edges: bool) -> Self {
+        self.include_edges = include_edges;
+        self
+    }
+}
+
+/// One graph neighbor with the payloads its read asked for. Returned by
+/// [`RociaDbClient::neighbor_entries_out`] and
+/// [`RociaDbClient::neighbor_entries_in`].
+///
+/// The payloads stay raw JSON bytes, since a node and its edge rarely share a
+/// type: decode them with [`NeighborEntry::node`] and [`NeighborEntry::edge`].
+///
+/// # What a `None` payload means
+///
+/// One of three things, which this type cannot tell apart:
+///
+/// - the read did not ask for it ([`NeighborOptions`]);
+/// - the server predates rocia-db 1.1.0, which ignores the options and
+///   answers with ids alone;
+/// - for `node_json`, the edge is an orphan: its node is gone, deleted by a
+///   server older than the cascade of [`RociaDbClient::delete_node`]. The
+///   neighbor is still listed, with no node, rather than failing the page.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborEntry {
+    /// Id of the neighboring node: the edge's `to` for an outgoing read, its
+    /// `from` for an incoming one.
+    pub node_id: String,
+    /// Id of the edge connecting the queried node to `node_id`.
+    pub edge_id: String,
+    /// The neighbor's node JSON, as [`RociaDbClient::get_node`] returns it,
+    /// when it was asked for and the node exists. See [what a `None`
+    /// means](NeighborEntry#what-a-none-payload-means).
+    pub node_json: Option<Vec<u8>>,
+    /// The connecting edge's own properties, as [`RociaDbClient::get_edge`]
+    /// returns them, when they were asked for. See [what a `None`
+    /// means](NeighborEntry#what-a-none-payload-means).
+    pub edge_json: Option<Vec<u8>>,
+}
+
+impl NeighborEntry {
+    /// Decode the neighbor's node JSON into `T`: `Ok(None)` when there is
+    /// none, [`RociaDbError::Decode`] when it does not fit `T`.
+    pub fn node<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        decode_payload(self.node_json.as_deref(), "neighbor node json")
+    }
+
+    /// Decode the connecting edge's properties into `T`: `Ok(None)` when
+    /// there are none, [`RociaDbError::Decode`] when they do not fit `T`.
+    pub fn edge<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        decode_payload(self.edge_json.as_deref(), "neighbor edge json")
+    }
+}
+
+/// Decode an optional JSON payload, naming `context` on a decode error.
+fn decode_payload<T: DeserializeOwned>(
+    json: Option<&[u8]>,
+    context: &'static str,
+) -> Result<Option<T>> {
+    json.map(|json| serde_json::from_slice(json).decode_context(context))
+        .transpose()
+}
+
+/// Map a neighbor off the wire to a [`NeighborEntry`], payloads included.
+fn neighbor_entry_from_wire(neighbor: WireNeighbor) -> NeighborEntry {
+    NeighborEntry {
+        node_id: neighbor.node_id,
+        edge_id: neighbor.edge_id,
+        node_json: neighbor.node_json,
+        edge_json: neighbor.edge_json,
+    }
+}
+
+/// Map every item of a page, keeping its cursor.
+fn map_page<A, B>(page: Page<A>, map: impl FnMut(A) -> B) -> Page<B> {
+    Page {
+        items: page.items.into_iter().map(map).collect(),
+        next_cursor: page.next_cursor,
     }
 }
 
@@ -1239,38 +1351,18 @@ impl RociaDbClient {
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> Result<Page<Neighbor>> {
-        debug!(
-            tenant_id = tenant_id,
-            graph = graph,
-            from = from,
-            label = label,
-            limit = limit.unwrap_or(DEFAULT_PAGE_SIZE),
-            cursor = cursor.unwrap_or(""),
-            "listing outgoing neighbors"
-        );
-        let request = NeighborsOutRequest {
-            tenant_id: tenant_id.to_string(),
-            graph: graph.to_string(),
-            from: from.to_string(),
-            label: label.to_string(),
-            page: page_request(limit, cursor)?,
-            include_nodes: false,
-            include_edges: false,
-        };
-        let response = self
-            .unary("failed to get outgoing neighbors", request, |request| {
-                let mut upstream = self.upstream_graph.clone();
-                async move { upstream.neighbors_out(request).await }
-            })
+        let page = self
+            .neighbors_out_page(
+                tenant_id,
+                graph,
+                from,
+                label,
+                limit,
+                cursor,
+                NeighborOptions::new(),
+            )
             .await?;
-        Ok(Page {
-            items: response
-                .neighbors
-                .into_iter()
-                .map(neighbor_from_wire)
-                .collect(),
-            next_cursor: response.page.and_then(|page| non_empty(page.next_cursor)),
-        })
+        Ok(map_page(page, neighbor_from_wire))
     }
 
     /// Return one paginated page of incoming neighbors.
@@ -1291,6 +1383,152 @@ impl RociaDbClient {
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> Result<Page<Neighbor>> {
+        let page = self
+            .neighbors_in_page(
+                tenant_id,
+                graph,
+                to,
+                label,
+                limit,
+                cursor,
+                NeighborOptions::new(),
+            )
+            .await?;
+        Ok(map_page(page, neighbor_from_wire))
+    }
+
+    /// Return one page of outgoing neighbors with the payloads `options` asks
+    /// for: each neighbor's node JSON, each connecting edge's properties, or
+    /// both.
+    ///
+    /// One call, whatever the options: the server reads the page and its
+    /// payloads on one state of the store — one transaction on TiKV, one
+    /// snapshot on RocksDB — so a payload is never newer or older than the
+    /// page that lists it. That read goes to the store, not through the
+    /// cache that serves [`RociaDbClient::get_node`]. With both options off
+    /// the server's answer is exactly [`RociaDbClient::neighbors_out`]'s.
+    ///
+    /// Pagination and the cursor's scoping are [`RociaDbClient::neighbors_out`]'s
+    /// own: the same `limit` rules, checked before any call, and a cursor that
+    /// belongs to the `(tenant_id, graph, from, label, direction)` it was issued
+    /// for — the options are not part of that scope.
+    ///
+    /// A `None` payload means it was not asked for, the server predates
+    /// rocia-db 1.1.0 (which ignores the options), or — for a node — the edge
+    /// is an orphan; see [`NeighborEntry`].
+    ///
+    /// # Size
+    ///
+    /// The whole page, payloads included, is one response and must fit in
+    /// the client's [`max_decoding_message_size`] (4 MiB unless the builder
+    /// set it): a page of large nodes that outgrows it fails with a
+    /// [`RociaDbError::Status`] of code `OUT_OF_RANGE`, and nothing of the
+    /// page is returned. Lower `limit`, or raise the ceiling.
+    ///
+    /// [`max_decoding_message_size`]: crate::RociaDbBuilder::max_decoding_message_size
+    // The crate's conventions fix this shape: positional pagination, then the
+    // options struct last.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn neighbor_entries_out(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        from: &str,
+        label: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        options: NeighborOptions,
+    ) -> Result<Page<NeighborEntry>> {
+        let page = self
+            .neighbors_out_page(tenant_id, graph, from, label, limit, cursor, options)
+            .await?;
+        Ok(map_page(page, neighbor_entry_from_wire))
+    }
+
+    /// Return one page of incoming neighbors with the payloads `options` asks
+    /// for.
+    ///
+    /// The incoming counterpart of [`RociaDbClient::neighbor_entries_out`],
+    /// with [`RociaDbClient::neighbors_in`]'s pagination and cursor scoping;
+    /// see it for the single read, the cache, what a `None` payload means and
+    /// the size ceiling, which are identical.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn neighbor_entries_in(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        to: &str,
+        label: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        options: NeighborOptions,
+    ) -> Result<Page<NeighborEntry>> {
+        let page = self
+            .neighbors_in_page(tenant_id, graph, to, label, limit, cursor, options)
+            .await?;
+        Ok(map_page(page, neighbor_entry_from_wire))
+    }
+
+    /// One `NeighborsOut` page as the wire carries it: the one call behind
+    /// both [`RociaDbClient::neighbors_out`] and
+    /// [`RociaDbClient::neighbor_entries_out`].
+    #[allow(clippy::too_many_arguments)]
+    async fn neighbors_out_page(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        from: &str,
+        label: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        options: NeighborOptions,
+    ) -> Result<Page<WireNeighbor>> {
+        debug!(
+            tenant_id = tenant_id,
+            graph = graph,
+            from = from,
+            label = label,
+            limit = limit.unwrap_or(DEFAULT_PAGE_SIZE),
+            cursor = cursor.unwrap_or(""),
+            include_nodes = options.include_nodes,
+            include_edges = options.include_edges,
+            "listing outgoing neighbors"
+        );
+        let request = NeighborsOutRequest {
+            tenant_id: tenant_id.to_string(),
+            graph: graph.to_string(),
+            from: from.to_string(),
+            label: label.to_string(),
+            page: page_request(limit, cursor)?,
+            include_nodes: options.include_nodes,
+            include_edges: options.include_edges,
+        };
+        let response = self
+            .unary("failed to get outgoing neighbors", request, |request| {
+                let mut upstream = self.upstream_graph.clone();
+                async move { upstream.neighbors_out(request).await }
+            })
+            .await?;
+        Ok(Page {
+            items: response.neighbors,
+            next_cursor: response.page.and_then(|page| non_empty(page.next_cursor)),
+        })
+    }
+
+    /// One `NeighborsIn` page as the wire carries it: the one call behind
+    /// both [`RociaDbClient::neighbors_in`] and
+    /// [`RociaDbClient::neighbor_entries_in`].
+    #[allow(clippy::too_many_arguments)]
+    async fn neighbors_in_page(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        to: &str,
+        label: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        options: NeighborOptions,
+    ) -> Result<Page<WireNeighbor>> {
         debug!(
             tenant_id = tenant_id,
             graph = graph,
@@ -1298,6 +1536,8 @@ impl RociaDbClient {
             label = label,
             limit = limit.unwrap_or(DEFAULT_PAGE_SIZE),
             cursor = cursor.unwrap_or(""),
+            include_nodes = options.include_nodes,
+            include_edges = options.include_edges,
             "listing incoming neighbors"
         );
         let request = NeighborsInRequest {
@@ -1306,8 +1546,8 @@ impl RociaDbClient {
             to: to.to_string(),
             label: label.to_string(),
             page: page_request(limit, cursor)?,
-            include_nodes: false,
-            include_edges: false,
+            include_nodes: options.include_nodes,
+            include_edges: options.include_edges,
         };
         let response = self
             .unary("failed to get incoming neighbors", request, |request| {
@@ -1316,11 +1556,7 @@ impl RociaDbClient {
             })
             .await?;
         Ok(Page {
-            items: response
-                .neighbors
-                .into_iter()
-                .map(neighbor_from_wire)
-                .collect(),
+            items: response.neighbors,
             next_cursor: response.page.and_then(|page| non_empty(page.next_cursor)),
         })
     }
@@ -1523,6 +1759,11 @@ impl RociaDbClient {
     /// A neighbor whose node has been deleted between the two calls makes
     /// the whole page fail with `NOT_FOUND`, since the page is decoded as a
     /// unit — the same behaviour as the all-pages variants.
+    ///
+    /// Against rocia-db 1.1.0 or later,
+    /// [`RociaDbClient::neighbor_entries_out`] with
+    /// [`NeighborOptions::with_include_nodes`] reads the same page and its
+    /// nodes in one call, on one state of the store.
     pub async fn neighbor_nodes_out<T: DeserializeOwned>(
         &self,
         tenant_id: &str,
@@ -1548,7 +1789,9 @@ impl RociaDbClient {
     ///
     /// The incoming counterpart of [`RociaDbClient::neighbor_nodes_out`],
     /// built on [`RociaDbClient::neighbors_in`]; see it for the cost and the
-    /// cursor rules, which are identical.
+    /// cursor rules, which are identical. Against rocia-db 1.1.0 or later,
+    /// [`RociaDbClient::neighbor_entries_in`] reads the page and its nodes in
+    /// one call.
     pub async fn neighbor_nodes_in<T: DeserializeOwned>(
         &self,
         tenant_id: &str,
@@ -1753,6 +1996,7 @@ mod tests {
         build_shortest_path_request, edge_from_response, group_preserving_order,
         next_pagination_cursor, path_from_response,
     };
+    use super::{WireNeighbor, neighbor_entry_from_wire};
     use crate::pb::upstream::v1::put_node_request;
     use crate::pb::upstream::v1::{
         GetEdgeResponse, PathDirection as WirePathDirection, ShortestPathResponse,
@@ -1760,6 +2004,46 @@ mod tests {
     use crate::{RociaDbError, WriteCondition, non_empty, page_request};
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn neighbor_entry_decodes_its_payloads() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Weight {
+            weight: u32,
+        }
+        let entry = neighbor_entry_from_wire(WireNeighbor {
+            node_id: "b".to_string(),
+            edge_id: "e".to_string(),
+            node_json: Some(br#"{"name":"bob"}"#.to_vec()),
+            edge_json: Some(br#"{"weight":3}"#.to_vec()),
+        });
+        assert_eq!(entry.node_id, "b");
+        assert_eq!(entry.edge_id, "e");
+        assert_eq!(
+            entry.node::<serde_json::Value>().expect("valid JSON"),
+            Some(json!({"name": "bob"}))
+        );
+        assert_eq!(
+            entry.edge::<Weight>().expect("valid JSON"),
+            Some(Weight { weight: 3 })
+        );
+        let error = entry
+            .node::<Weight>()
+            .expect_err("the node payload has no weight");
+        assert!(
+            matches!(error, RociaDbError::Decode { .. }),
+            "got: {error:?}"
+        );
+
+        let bare = neighbor_entry_from_wire(WireNeighbor {
+            node_id: "b".to_string(),
+            edge_id: "e".to_string(),
+            node_json: None,
+            edge_json: None,
+        });
+        assert_eq!(bare.node::<Weight>().expect("nothing to decode"), None);
+        assert_eq!(bare.edge::<Weight>().expect("nothing to decode"), None);
+    }
 
     #[test]
     fn node_if_version_and_if_absent_map_to_the_condition_oneof() {
