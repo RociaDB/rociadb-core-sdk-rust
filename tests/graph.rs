@@ -1805,3 +1805,126 @@ async fn shortest_path_by_steps_on_a_server_that_ignores_them_passes_at_the_same
         .expect("the server answered a path");
     assert_eq!(found.edge_ids, vec!["e3", "e4"]);
 }
+
+#[tokio::test]
+async fn put_nodes_carries_each_item_condition() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_node(TENANT, GRAPH, "a", &json!({"v": 1}), WriteOptions::new())
+        .await
+        .expect("the node write must succeed");
+    let version = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect("the versioned read must succeed")
+        .version
+        .expect("a 1.1 server reports the version");
+
+    client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [
+                NodeInput::new("a", json!({"v": 2})).with_if_version(version.clone()),
+                NodeInput::new("b", json!({"v": 1})).with_if_absent(),
+            ],
+        )
+        .await
+        .expect("both conditions hold");
+
+    let error = client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [NodeInput::new("a", json!({"v": 3})).with_if_version(version)],
+        )
+        .await
+        .expect_err("the version is stale now");
+    assert!(error.is_version_mismatch(), "got: {error}");
+    let error = client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [NodeInput::new("b", json!({"v": 2})).with_if_absent()],
+        )
+        .await
+        .expect_err("b exists now");
+    assert!(error.is_already_exists(), "got: {error}");
+
+    let a: Value = client
+        .get_node(TENANT, GRAPH, "a")
+        .await
+        .expect("the read must succeed");
+    let b: Value = client
+        .get_node(TENANT, GRAPH, "b")
+        .await
+        .expect("the read must succeed");
+    assert_eq!((a, b), (json!({"v": 2}), json!({"v": 1})));
+}
+
+#[tokio::test]
+async fn an_empty_if_version_in_put_nodes_sends_nothing() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let error = client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [
+                NodeInput::new("a", json!({})),
+                NodeInput::new("b", json!({})).with_if_version(""),
+            ],
+        )
+        .await
+        .expect_err("an empty version is what a server older than 1.1 returns");
+    assert!(
+        matches!(error, RociaDbError::Validation(_)),
+        "got: {error:?}"
+    );
+    assert!(
+        server.calls_for("PutNode").is_empty(),
+        "no item may be sent, the valid one included"
+    );
+}
+
+#[tokio::test]
+async fn get_node_versioned_returns_the_version() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_node(TENANT, GRAPH, "a", &json!({"v": 1}), WriteOptions::new())
+        .await
+        .expect("the node write must succeed");
+    let first = client
+        .get_node_versioned::<NodeBody>(TENANT, GRAPH, "a")
+        .await
+        .expect_err("the payload does not decode into NodeBody");
+    assert!(
+        matches!(first, RociaDbError::Decode { .. }),
+        "got: {first:?}"
+    );
+
+    let first = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect("the versioned read must succeed");
+    assert_eq!(first.value, json!({"v": 1}));
+    assert!(first.version.is_some(), "a 1.1 server reports the version");
+
+    client
+        .put_node(TENANT, GRAPH, "a", &json!({"v": 2}), WriteOptions::new())
+        .await
+        .expect("the node write must succeed");
+    let second = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect("the versioned read must succeed");
+    assert_ne!(first.version, second.version, "new content, new version");
+
+    let error = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "missing")
+        .await
+        .expect_err("an absent node is NOT_FOUND, as with get_node");
+    assert!(error.is_not_found(), "got: {error}");
+}

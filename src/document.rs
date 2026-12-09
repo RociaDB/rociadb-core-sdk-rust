@@ -9,13 +9,13 @@
 //! on [`RociaDbClient`].
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
-    DeleteDocRequest, FindByFieldRequest, GetDocRequest, ListCollectionsRequest, ListDocRequest,
-    PageResponse, PutDocRequest, PutNodeRequest, QueryDocRequest, QueryFilter, QueryOperator,
-    QuerySort, SortDirection,
+    DeleteDocRequest, FindByFieldRequest, GetDocRequest, GetDocResponse, ListCollectionsRequest,
+    ListDocRequest, PageResponse, PutDocRequest, PutNodeRequest, QueryDocRequest, QueryFilter,
+    QueryOperator, QuerySort, SortDirection, put_doc_request,
 };
 use crate::{
-    CollectionInfo, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, WriteOptions, non_empty,
-    page_request,
+    CollectionInfo, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, Versioned, WriteCondition,
+    WriteOptions, non_empty, page_request,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -117,7 +117,8 @@ impl NodeBinding {
 }
 
 /// Per-call options for [`RociaDbClient::put_document`]: an idempotency key,
-/// and optionally a graph node to bind the document to.
+/// optionally a [`WriteCondition`], and optionally a graph node to bind the
+/// document to.
 ///
 /// See the [idempotency key
 /// defaults](WriteOptions#idempotency-key-defaults) for the key generated
@@ -132,6 +133,12 @@ pub struct DocumentWriteOptions {
     /// Graph node to upsert alongside the document. `None` writes the
     /// document only.
     pub node_binding: Option<NodeBinding>,
+    /// Condition the document write is applied under. `None` replaces
+    /// whatever is stored. With a [`node_binding`](Self::node_binding), the
+    /// condition applies to the document only: the node write stays
+    /// unconditional, and it is not sent at all when the document write is
+    /// refused.
+    pub condition: Option<WriteCondition>,
 }
 
 impl DocumentWriteOptions {
@@ -153,6 +160,31 @@ impl DocumentWriteOptions {
     /// are not atomic).
     pub fn with_node_binding(mut self, node_binding: NodeBinding) -> Self {
         self.node_binding = Some(node_binding);
+        self
+    }
+
+    /// Write only if the stored document still has `version`, the one
+    /// [`RociaDbClient::get_document_versioned`] returned; otherwise the call
+    /// fails with [`is_version_mismatch`](crate::RociaDbError::is_version_mismatch)
+    /// and writes nothing. See [`WriteCondition::IfVersion`].
+    ///
+    /// Replaces [`with_if_absent`](Self::with_if_absent) if both are called:
+    /// a write carries one condition at most. **A server older than rocia-db
+    /// 1.1.0 ignores the condition and writes anyway.**
+    pub fn with_if_version(mut self, version: impl Into<String>) -> Self {
+        self.condition = Some(WriteCondition::IfVersion(version.into()));
+        self
+    }
+
+    /// Write only if no document is stored under the id; otherwise the call
+    /// fails with [`is_already_exists`](crate::RociaDbError::is_already_exists)
+    /// and writes nothing. See [`WriteCondition::IfAbsent`].
+    ///
+    /// Replaces [`with_if_version`](Self::with_if_version) if both are called.
+    /// **A server older than rocia-db 1.1.0 ignores the condition and writes
+    /// anyway**, over a document already there.
+    pub fn with_if_absent(mut self) -> Self {
+        self.condition = Some(WriteCondition::IfAbsent);
         self
     }
 }
@@ -339,7 +371,17 @@ fn build_put_doc_request<T: Serialize + ?Sized>(
     document_id: &str,
     value: &T,
     request_id: String,
+    condition: Option<WriteCondition>,
 ) -> Result<PutDocRequest> {
+    let condition = condition
+        .map(|condition| {
+            condition.into_wire(
+                "if_version",
+                put_doc_request::Condition::IfVersion,
+                put_doc_request::Condition::IfAbsent,
+            )
+        })
+        .transpose()?;
     let json = serde_json::to_vec(value).encode_context("document json")?;
     Ok(PutDocRequest {
         tenant_id: tenant_id.to_string(),
@@ -347,7 +389,7 @@ fn build_put_doc_request<T: Serialize + ?Sized>(
         id: document_id.to_string(),
         json,
         request_id,
-        condition: None,
+        condition,
     })
 }
 
@@ -466,7 +508,10 @@ impl RociaDbClient {
     /// operation to fall back on: if you only meant to update part of a
     /// document, read the existing one first with
     /// [`RociaDbClient::get_document`], apply your change to the decoded
-    /// value, and write the complete result back here.
+    /// value, and write the complete result back here — with
+    /// [`DocumentWriteOptions::with_if_version`], so that a change someone
+    /// else made in between is refused rather than erased (see *Writing without
+    /// overwriting* in `docs/documents.md`).
     ///
     /// With [`DocumentWriteOptions::with_node_binding`], this also upserts
     /// the graph node `"{label}:{document_id}"` in the binding's graph,
@@ -513,13 +558,21 @@ impl RociaDbClient {
                 )
             })
             .transpose()?;
-        let request = build_put_doc_request(tenant_id, collection, document_id, value, request_id)?;
+        let request = build_put_doc_request(
+            tenant_id,
+            collection,
+            document_id,
+            value,
+            request_id,
+            options.condition,
+        )?;
 
         debug!(
             tenant_id = tenant_id,
             collection = collection,
             document_id = document_id,
             has_node_binding = node_request.is_some(),
+            conditional = request.condition.is_some(),
             "upserting document"
         );
         self.unary("failed to upsert document", request, |request| {
@@ -573,18 +626,65 @@ impl RociaDbClient {
             document_id = document_id,
             "loading document"
         );
+        let response = self.get_doc(tenant_id, collection, document_id).await?;
+        serde_json::from_slice::<T>(&response.json).decode_context("document")
+    }
+
+    /// Fetch a single document like [`get_document`](Self::get_document), and
+    /// the version the server reports for it.
+    ///
+    /// The version is what [`DocumentWriteOptions::with_if_version`] takes:
+    /// read, change the value, and write it back only if nobody wrote the
+    /// document in between. It fingerprints the stored content, so two
+    /// documents with the same content have the same version; compare it for
+    /// equality only. It is `None` from a server older than rocia-db 1.1.0,
+    /// which does not report one — and ignores write conditions. Same call,
+    /// same errors as [`get_document`](Self::get_document): an unknown
+    /// `document_id` is `NOT_FOUND`.
+    ///
+    /// The listings report no version: read the document to rewrite through
+    /// this method.
+    pub async fn get_document_versioned<T>(
+        &self,
+        tenant_id: &str,
+        collection: &str,
+        document_id: &str,
+    ) -> Result<Versioned<T>>
+    where
+        T: DeserializeOwned,
+    {
+        debug!(
+            tenant_id = tenant_id,
+            collection = collection,
+            document_id = document_id,
+            "loading document with its version"
+        );
+        let response = self.get_doc(tenant_id, collection, document_id).await?;
+        let value = serde_json::from_slice::<T>(&response.json).decode_context("document")?;
+        Ok(Versioned {
+            value,
+            version: non_empty(response.version),
+        })
+    }
+
+    /// The one `GetDoc` call behind [`get_document`](Self::get_document) and
+    /// [`get_document_versioned`](Self::get_document_versioned).
+    async fn get_doc(
+        &self,
+        tenant_id: &str,
+        collection: &str,
+        document_id: &str,
+    ) -> Result<GetDocResponse> {
         let request = GetDocRequest {
             tenant_id: tenant_id.to_string(),
             collection: collection.to_string(),
             id: document_id.to_string(),
         };
-        let response = self
-            .unary("failed to load document", request, |request| {
-                let mut upstream = self.upstream_document.clone();
-                async move { upstream.get_doc(request).await }
-            })
-            .await?;
-        serde_json::from_slice::<T>(&response.json).decode_context("document")
+        self.unary("failed to load document", request, |request| {
+            let mut upstream = self.upstream_document.clone();
+            async move { upstream.get_doc(request).await }
+        })
+        .await
     }
 
     /// Delete one document.
@@ -848,9 +948,69 @@ mod tests {
         build_node_binding_request, build_put_doc_request, build_query_filters,
         decode_document_page, default_delete_document_request_id, default_document_request_id,
     };
-    use crate::RociaDbError;
-    use crate::pb::upstream::v1::{PageResponse, QueryOperator, SortDirection};
+    use crate::pb::upstream::v1::{PageResponse, QueryOperator, SortDirection, put_doc_request};
+    use crate::{RociaDbError, WriteCondition};
     use serde_json::json;
+
+    fn put_doc_with(
+        condition: Option<WriteCondition>,
+    ) -> crate::Result<crate::pb::upstream::v1::PutDocRequest> {
+        build_put_doc_request(
+            "tenant-1",
+            "products",
+            "sku-1",
+            &json!({"name": "widget"}),
+            "req-1".to_string(),
+            condition,
+        )
+    }
+
+    #[test]
+    fn if_version_and_if_absent_map_to_the_condition_oneof() {
+        assert_eq!(put_doc_with(None).expect("valid").condition, None);
+        assert_eq!(
+            put_doc_with(Some(WriteCondition::IfVersion("v1".to_string())))
+                .expect("valid")
+                .condition,
+            Some(put_doc_request::Condition::IfVersion("v1".to_string()))
+        );
+        assert_eq!(
+            put_doc_with(Some(WriteCondition::IfAbsent))
+                .expect("valid")
+                .condition,
+            Some(put_doc_request::Condition::IfAbsent(true))
+        );
+    }
+
+    #[test]
+    fn the_last_condition_setter_wins() {
+        assert_eq!(
+            DocumentWriteOptions::new()
+                .with_if_absent()
+                .with_if_version("v1")
+                .condition,
+            Some(WriteCondition::IfVersion("v1".to_string()))
+        );
+        assert_eq!(
+            DocumentWriteOptions::new()
+                .with_if_version("v1")
+                .with_if_absent()
+                .condition,
+            Some(WriteCondition::IfAbsent)
+        );
+        assert_eq!(DocumentWriteOptions::new().condition, None);
+    }
+
+    #[test]
+    fn an_empty_if_version_is_a_validation_error() {
+        let error = put_doc_with(Some(WriteCondition::IfVersion(String::new())))
+            .expect_err("an empty version can only come from a server that sends none");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        assert!(error.to_string().contains("if_version"), "got: {error}");
+    }
 
     #[test]
     fn document_write_options_default_to_no_request_id_and_no_binding() {
@@ -910,6 +1070,7 @@ mod tests {
             "sku-1",
             &json!({"name": "widget"}),
             "req-1".to_string(),
+            None,
         )
         .expect("a valid value must encode");
 
@@ -951,6 +1112,7 @@ mod tests {
             "sku-1",
             &AlwaysFailsToSerialize,
             "req-1".to_string(),
+            None,
         )
         .expect_err("an always-failing Serialize impl must fail to encode");
         assert!(

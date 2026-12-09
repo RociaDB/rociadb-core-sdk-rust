@@ -51,7 +51,7 @@ one call.
 | a `ClientTlsConfig` the endpoint rejects | `Config` |
 | a zero `connect_timeout`, `request_timeout` or `max_file_bytes` | `Config` |
 | a failed dial, a DNS failure, a refused connection | `Connection` |
-| a file over `max_file_bytes`, a zero page limit, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
+| a file over `max_file_bytes`, a zero page limit, an empty `if_version`, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
 
 ### `Io`
 
@@ -136,6 +136,7 @@ only the `reason` says why — which decides what to do next. Branch on
 
 | Code | `reason` | What happened | Replay? |
 | ---- | -------- | ------------- | ------- |
+| `FAILED_PRECONDITION` | `version_mismatch` | a conditional write named a version the stored item no longer has — written or deleted by someone else since the read. Nothing was written, and the server did not keep the call's `request_id` | **not as is** — read again with `get_document_versioned` / `get_node_versioned`, decide, and write with the new version (`is_version_mismatch()`) |
 | `FAILED_PRECONDITION` | `tenant_purging` | the operator is erasing this tenant; any call naming it is refused, reads included | **no** — nothing it held will be served again; once the purge ends, the tenant starts over empty on its next write |
 | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | the whole installation is being decommissioned | **no**, not here and not on another node of the same installation |
 | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | the write would take the installation past `limits.max_storage_bytes`; the message gives usage and quota in bytes | **not as is** — reads, deletes and writes that do not grow still pass, so free space first |
@@ -189,7 +190,8 @@ let document = match outcome {
 | `is_permission_denied()` | `PERMISSION_DENIED` | valid token, missing scope — a write with a read-only token, or any call at all, reads included, with a token from the server's `admin` account: final, a refresh will not help |
 | `is_not_found()` | `NOT_FOUND` | every single-item read can return it, and so can `add_edge` when an endpoint node is missing, and `shortest_path` when `from`, `to` or a waypoint is not a node. Listings return an empty page instead, and the deletes are idempotent, so neither ever reports it |
 | `is_invalid_argument()` | `INVALID_ARGUMENT` | a rule only the server knows; retrying changes nothing |
-| `is_already_exists()` | `ALREADY_EXISTS` | in this SDK, only `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule |
+| `is_already_exists()` | `ALREADY_EXISTS` | `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule, and a write under `with_if_absent()` whose id is taken |
+| `is_version_mismatch()` | `FAILED_PRECONDITION`, reason `version_mismatch` | a write under `with_if_version()` whose version is no longer the stored one: nothing was written; read again, then decide |
 | `is_aborted()` | `ABORTED` | a transient storage conflict the caller is expected to replay — below |
 
 ## `ABORTED`: the code every caller must replay

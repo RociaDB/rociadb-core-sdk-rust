@@ -43,7 +43,85 @@ the current version has deletes them, the same way writing a shorter file
 over a longer one truncates what used to follow. The server has no merge or
 patch operation to fall back on — read the existing document with
 `get_document`, apply the change to the decoded value, and write the
-complete result back.
+complete result back, under a condition if someone else may write it too.
+
+### Writing without overwriting
+
+Two clients that read the same document, each change a field and write it
+back erase each other's change, and neither is told. A **write condition**
+closes that gap: read the document with its version, and write it back only
+if it still has that version.
+
+```rust,no_run
+use rociadb_sdk::DocumentWriteOptions;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Account {
+    balance: i64,
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+// One key for the whole operation, kept across attempts: see below.
+let request_id = "deposit-7f3a";
+loop {
+    let read = client
+        .get_document_versioned::<Account>("tenant-1", "accounts", "acc-1")
+        .await?;
+    let Some(version) = read.version else {
+        return Err("this server reports no version, so it cannot write conditionally".into());
+    };
+    let mut account = read.value;
+    account.balance += 10;
+    let options = DocumentWriteOptions::new()
+        .with_request_id(request_id)
+        .with_if_version(version);
+    match client
+        .put_document("tenant-1", "accounts", "acc-1", &account, options)
+        .await
+    {
+        Ok(()) => break,
+        // Written by someone else since the read: read it again.
+        Err(error) if error.is_version_mismatch() => continue,
+        Err(error) => return Err(error.into()),
+    }
+}
+# Ok(())
+# }
+```
+
+`with_if_version(version)` writes only if the stored document still has that
+version; otherwise the call fails with `FAILED_PRECONDITION`, reason
+`version_mismatch` (`is_version_mismatch()`), including when the document
+was deleted since. `with_if_absent()` creates and never replaces: a taken id
+fails with `ALREADY_EXISTS` (`is_already_exists()`). A write carries one
+condition at most, so the last of the two setters called wins. **A refused
+write writes nothing**, and with a node binding the node is not written either.
+
+The version fingerprints the stored content, so two documents with the same
+content have the same version. It is opaque: compare it for equality only.
+The listings report none; read the one document you mean to rewrite with
+`get_document_versioned`.
+
+Keep **one `request_id` for the whole loop**. The server does not keep the key
+of a refused write, so the next attempt under the same key is judged afresh.
+A write that landed but whose answer was lost, on the other hand, did keep it:
+the next attempt is recognised as a replay and absorbed — before its now-stale
+version is even compared — instead of adding 10 a second time. A fresh key per
+attempt would lose that protection.
+
+The server compares and writes atomically: of two writers that pass the same
+version, one succeeds. On a deployment of several instances, a read served
+from a cache the invalidation has not reached yet can return a version
+already replaced; the write is then refused, because storage judges the
+condition, never the cache, and a read a moment later returns the right one.
+
+**A server older than rocia-db 1.1.0 ignores the condition and writes
+anyway.** Its reads report no version, which `get_document_versioned` returns
+as `None` — the sign to look for, as in the loop above. An empty version is
+refused before anything is sent, with `RociaDbError::Validation`.
 
 `delete_document` is **idempotent**: deleting an id that does not exist
 succeeds rather than returning `NOT_FOUND`, and so do `delete_node`,
@@ -266,6 +344,7 @@ RPC itself.
 | JSON payload size | The encoded payload of `put_document`, `put_node` and `add_edge` must not exceed the server's `limits.max_doc_bytes`, **2 MiB by default**. Larger payloads are `INVALID_ARGUMENT`. |
 | `search_documents` value | Must serialize to a JSON **scalar** — a string, number, bool or null. An object or array is `INVALID_ARGUMENT`. |
 | `query_documents` with `Contains` | Case-insensitive substring match, but a term shorter than **3 characters is not indexable**. A query in which *no* filter is indexable is refused with `INVALID_ARGUMENT` rather than served from a full scan — pair a short term with an `Eq` or `In` filter on another field. |
+| Write conditions | `with_if_version` with a version that is no longer the stored one is `FAILED_PRECONDITION`, reason `version_mismatch`; `with_if_absent` on a taken id is `ALREADY_EXISTS`. Either way nothing is written. An empty version is rejected client-side with `RociaDbError::Validation`. See [Writing without overwriting](#writing-without-overwriting). |
 | `query_documents` with a comparison | One bound, a number or a string; any other bound is `INVALID_ARGUMENT`, and so is a comparison on `id` with no other indexable filter. While the range index is being built after an upgrade, a query with no indexable filter but comparisons is `UNAVAILABLE`, reason `range_index_building`. See [Comparisons](#comparisons). |
 | Page limits | `limit == 0` is rejected client-side with `RociaDbError::Validation`; the server's own ceiling (`limits.max_page_size`, 200 by default) is its to enforce. See [pagination](pagination.md). |
 

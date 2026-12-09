@@ -610,6 +610,88 @@ impl WriteOptions {
     }
 }
 
+/// The condition a document or node write is applied under, so that it does
+/// not overwrite a change it has not seen.
+///
+/// Without one, a write replaces whatever is stored: two clients that read the
+/// same document, each change one field and write it back erase each other's
+/// change, and neither is told. Set one with
+/// [`DocumentWriteOptions::with_if_version`] /
+/// [`DocumentWriteOptions::with_if_absent`], or the same two setters on
+/// [`NodeInput`]. **A refused write writes nothing**, and the server does not
+/// keep its idempotency key, so the same call made again with a version read
+/// afresh is judged anew.
+///
+/// The server compares and writes atomically: of two writers that pass the
+/// same version, one succeeds and the other gets the mismatch. A replay of a
+/// write that already landed is recognised by its `request_id` *before* the
+/// condition is judged, so it succeeds even though the version it carries is
+/// stale by then — which is why a retry must keep the same `request_id`.
+///
+/// **A server older than rocia-db 1.1.0 ignores the condition and writes
+/// anyway**, as if none had been set. A version read back as `None` (see
+/// [`Versioned::version`]) is the sign that you are talking to one.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WriteCondition {
+    /// Write only if the stored item still has this version — the one
+    /// [`get_document_versioned`](RociaDbClient::get_document_versioned) or
+    /// [`get_node_versioned`](RociaDbClient::get_node_versioned) returned.
+    /// Otherwise the write fails with `FAILED_PRECONDITION`, reason
+    /// `version_mismatch` ([`RociaDbError::is_version_mismatch`]), including
+    /// when the item has been deleted since. An empty version is refused with
+    /// [`RociaDbError::Validation`] before anything is sent: it is what a
+    /// server that does not report versions returns, and it would match
+    /// nothing.
+    IfVersion(String),
+    /// Write only if nothing is stored under the id: create, never replace.
+    /// Otherwise the write fails with `ALREADY_EXISTS`
+    /// ([`RociaDbError::is_already_exists`]).
+    IfAbsent,
+}
+
+impl WriteCondition {
+    /// Convert into one of the `oneof condition` enums prost generates — one
+    /// per request message, hence the two constructors — refusing an empty
+    /// [`IfVersion`](Self::IfVersion) with a validation error that names
+    /// `field`.
+    pub(crate) fn into_wire<C>(
+        self,
+        field: &str,
+        if_version: impl FnOnce(String) -> C,
+        if_absent: impl FnOnce(bool) -> C,
+    ) -> Result<C> {
+        match self {
+            Self::IfVersion(version) if version.is_empty() => {
+                Err(RociaDbError::validation(format!(
+                    "{field} must not be empty: pass the version a read returned, or set no \
+                     condition (an empty version means the server does not report versions)"
+                )))
+            }
+            Self::IfVersion(version) => Ok(if_version(version)),
+            Self::IfAbsent => Ok(if_absent(true)),
+        }
+    }
+}
+
+/// A value read together with the version the server reported for it, as
+/// returned by [`RociaDbClient::get_document_versioned`] and
+/// [`RociaDbClient::get_node_versioned`].
+///
+/// The version is what [`WriteCondition::IfVersion`] takes, to write back
+/// only if nothing has changed since this read.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Versioned<T> {
+    /// The decoded value.
+    pub value: T,
+    /// The version of the stored item: a fingerprint of its content, so two
+    /// items with the same content have the same version. Opaque — compare it
+    /// for equality only. `None` from a server older than rocia-db 1.1.0,
+    /// which does not report one (and ignores write conditions).
+    pub version: Option<String>,
+}
+
 /// Build a `PageRequest` applying the SDK default page size.
 ///
 /// The server rejects `limit == 0` with `INVALID_ARGUMENT`; this is

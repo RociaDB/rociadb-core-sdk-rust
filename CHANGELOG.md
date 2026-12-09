@@ -63,6 +63,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server older than rocia-db 1.1.0 sends none, and the field is `None`.
   `FileMetadata` is `#[non_exhaustive]`, so the new field breaks nothing. See
   *Metadata, listing and deletion* in `docs/files.md`.
+- **Conditional writes: `WriteCondition`, and `with_if_version` /
+  `with_if_absent` on `DocumentWriteOptions` and `NodeInput`**, for the
+  `oneof condition` the 1.1.0 contract adds to `PutDoc` and `PutNode`.
+  `with_if_version(version)` writes only if the stored item still has that
+  version, and otherwise fails with `FAILED_PRECONDITION`, reason
+  `version_mismatch`, which the new `RociaDbError::is_version_mismatch()`
+  tests; `with_if_absent()` creates and never replaces, and otherwise fails with
+  `ALREADY_EXISTS`. A refused write writes nothing, and the server does not keep
+  its `request_id`, while a replay of a write that landed is absorbed before its
+  condition is judged. With a node binding, the condition applies to the
+  document and the node is not written when the document is refused. `put_node`
+  takes no condition: a single conditional node is a one-item `put_nodes`. An
+  empty version is a `RociaDbError::Validation` before any call. **A server
+  older than rocia-db 1.1.0 ignores the condition and writes anyway.**
+  `DocumentWriteOptions` and `NodeInput` are `#[non_exhaustive]`, so the new
+  `condition` field breaks nothing. See *Writing without overwriting* in
+  `docs/documents.md`.
+- **Versioned reads: `get_document_versioned` and `get_node_versioned`**,
+  returning a `Versioned<T>` — the decoded `value` and the `version` the server
+  reports for it, the one `with_if_version` takes. The version fingerprints the
+  stored content; it is `None` from a server older than rocia-db 1.1.0. Same
+  RPC and same errors as `get_document` / `get_node`, which are unchanged.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not

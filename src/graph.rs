@@ -10,13 +10,14 @@
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
     AddEdgeRequest, DeleteEdgeRequest, DeleteNodeRequest, GetEdgeRequest, GetEdgeResponse,
-    GetNodeRequest, ListGraphsRequest, ListNodesRequest, Neighbor as WireNeighbor,
+    GetNodeRequest, GetNodeResponse, ListGraphsRequest, ListNodesRequest, Neighbor as WireNeighbor,
     NeighborsInRequest, NeighborsOutRequest, PathDirection as WirePathDirection,
     PathStep as WirePathStep, PutNodeRequest, ShortestPathRequest, ShortestPathResponse,
+    put_node_request,
 };
 use crate::{
-    CONCURRENT_REQUESTS, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, RociaDbError,
-    WriteOptions, non_empty, page_request,
+    CONCURRENT_REQUESTS, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, RociaDbError, Versioned,
+    WriteCondition, WriteOptions, non_empty, page_request,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Serialize, de::DeserializeOwned};
@@ -139,6 +140,11 @@ pub struct NodeInput {
     /// repeated `request_id` is recognized as the same write rather than a
     /// new one.
     pub request_id: Option<String>,
+    /// Condition this item's write is applied under. `None` replaces whatever
+    /// is stored. This is how a single node is written conditionally too:
+    /// [`RociaDbClient::put_node`] takes no condition, so pass a one-item
+    /// batch to [`RociaDbClient::put_nodes`].
+    pub condition: Option<WriteCondition>,
 }
 
 impl NodeInput {
@@ -150,12 +156,40 @@ impl NodeInput {
             node_id: node_id.into(),
             value,
             request_id: None,
+            condition: None,
         }
     }
 
     /// Set the idempotency key for this item; see [`NodeInput::request_id`].
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
+        self
+    }
+
+    /// Write this node only if the stored one still has `version`, the one
+    /// [`RociaDbClient::get_node_versioned`] returned; otherwise its `PutNode`
+    /// fails with
+    /// [`is_version_mismatch`](crate::RociaDbError::is_version_mismatch) and
+    /// writes nothing. See [`WriteCondition::IfVersion`].
+    ///
+    /// Replaces [`with_if_absent`](Self::with_if_absent) if both are called.
+    /// **A server older than rocia-db 1.1.0 ignores the condition and writes
+    /// anyway.**
+    pub fn with_if_version(mut self, version: impl Into<String>) -> Self {
+        self.condition = Some(WriteCondition::IfVersion(version.into()));
+        self
+    }
+
+    /// Write this node only if none is stored under its id; otherwise its
+    /// `PutNode` fails with
+    /// [`is_already_exists`](crate::RociaDbError::is_already_exists) and
+    /// writes nothing. See [`WriteCondition::IfAbsent`].
+    ///
+    /// Replaces [`with_if_version`](Self::with_if_version) if both are called.
+    /// **A server older than rocia-db 1.1.0 ignores the condition and writes
+    /// anyway**, over a node already there.
+    pub fn with_if_absent(mut self) -> Self {
+        self.condition = Some(WriteCondition::IfAbsent);
         self
     }
 }
@@ -521,7 +555,24 @@ fn edge_from_response<T>(edge_id: &str, response: GetEdgeResponse, value: T) -> 
 /// network-free function — the same reason
 /// [`crate::document::build_put_doc_request`] exists for a document write —
 /// so the request's field mapping is unit-testable without a live client.
-fn build_put_node_request(tenant_id: &str, graph: &str, node: NodeInput) -> Result<PutNodeRequest> {
+/// `index` is the item's position in the batch, which a refused condition
+/// names.
+fn build_put_node_request(
+    tenant_id: &str,
+    graph: &str,
+    index: usize,
+    node: NodeInput,
+) -> Result<PutNodeRequest> {
+    let condition = node
+        .condition
+        .map(|condition| {
+            condition.into_wire(
+                &format!("nodes[{index}].if_version"),
+                put_node_request::Condition::IfVersion,
+                put_node_request::Condition::IfAbsent,
+            )
+        })
+        .transpose()?;
     let json = serde_json::to_vec(&node.value).encode_context("node json")?;
     Ok(PutNodeRequest {
         tenant_id: tenant_id.to_string(),
@@ -529,14 +580,16 @@ fn build_put_node_request(tenant_id: &str, graph: &str, node: NodeInput) -> Resu
         node_id: node.node_id,
         json,
         request_id: node.request_id.unwrap_or_else(default_put_node_request_id),
-        condition: None,
+        condition,
     })
 }
 
 /// Build the ordered `PutNodeRequest` batch for [`RociaDbClient::put_nodes`],
 /// one [`build_put_node_request`] per item. Item order is preserved (`nodes`
 /// is consumed in the order given) and duplicate `node_id`s are not merged:
-/// each [`NodeInput`] becomes exactly one `PutNodeRequest`.
+/// each [`NodeInput`] becomes exactly one `PutNodeRequest`. Every item is
+/// built before any is sent, so an item that cannot be — a value that does not
+/// encode, an empty `if_version` — fails the batch with nothing written.
 fn build_put_node_requests(
     tenant_id: &str,
     graph: &str,
@@ -544,7 +597,8 @@ fn build_put_node_requests(
 ) -> Result<Vec<PutNodeRequest>> {
     nodes
         .into_iter()
-        .map(|node| build_put_node_request(tenant_id, graph, node))
+        .enumerate()
+        .map(|(index, node)| build_put_node_request(tenant_id, graph, index, node))
         .collect()
 }
 
@@ -768,18 +822,57 @@ impl RociaDbClient {
             node_id = node_id,
             "loading graph node"
         );
+        let response = self.get_node_response(tenant_id, graph, node_id).await?;
+        serde_json::from_slice(&response.json).decode_context("node json")
+    }
+
+    /// Fetch one node like [`get_node`](Self::get_node), and the version the
+    /// server reports for it.
+    ///
+    /// The version is what [`NodeInput::with_if_version`] takes, to write the
+    /// node back through [`put_nodes`](Self::put_nodes) only if nobody wrote it
+    /// in between. It fingerprints the stored content; compare it for equality
+    /// only. It is `None` from a server older than rocia-db 1.1.0, which does
+    /// not report one — and ignores write conditions. Same call, same errors
+    /// as [`get_node`](Self::get_node): an unknown `node_id` is `NOT_FOUND`.
+    pub async fn get_node_versioned<T: DeserializeOwned>(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        node_id: &str,
+    ) -> Result<Versioned<T>> {
+        debug!(
+            tenant_id = tenant_id,
+            graph = graph,
+            node_id = node_id,
+            "loading graph node with its version"
+        );
+        let response = self.get_node_response(tenant_id, graph, node_id).await?;
+        let value = serde_json::from_slice(&response.json).decode_context("node json")?;
+        Ok(Versioned {
+            value,
+            version: non_empty(response.version),
+        })
+    }
+
+    /// The one `GetNode` call behind [`get_node`](Self::get_node) and
+    /// [`get_node_versioned`](Self::get_node_versioned).
+    async fn get_node_response(
+        &self,
+        tenant_id: &str,
+        graph: &str,
+        node_id: &str,
+    ) -> Result<GetNodeResponse> {
         let request = GetNodeRequest {
             tenant_id: tenant_id.to_string(),
             graph: graph.to_string(),
             node_id: node_id.to_string(),
         };
-        let response = self
-            .unary("failed to load node", request, |request| {
-                let mut upstream = self.upstream_graph.clone();
-                async move { upstream.get_node(request).await }
-            })
-            .await?;
-        serde_json::from_slice(&response.json).decode_context("node json")
+        self.unary("failed to load node", request, |request| {
+            let mut upstream = self.upstream_graph.clone();
+            async move { upstream.get_node(request).await }
+        })
+        .await
     }
 
     /// Fetch one edge by id and decode its properties into `T`.
@@ -836,6 +929,11 @@ impl RociaDbClient {
     /// rather than merging them. See the [idempotency key
     /// defaults](WriteOptions#idempotency-key-defaults) for the key used
     /// when [`WriteOptions::request_id`] is unset.
+    ///
+    /// This write takes no [`WriteCondition`]. To write one node only if it
+    /// still has the version you read, or only if it does not exist yet, pass
+    /// a one-item batch to [`put_nodes`](Self::put_nodes):
+    /// `put_nodes(tenant_id, graph, [NodeInput::new(node_id, value).with_if_version(version)])`.
     pub async fn put_node<T: Serialize + ?Sized>(
         &self,
         tenant_id: &str,
@@ -889,6 +987,12 @@ impl RociaDbClient {
     /// `(tenant, operation, target, request_id)`, so already-applied writes
     /// are recognized and skipped rather than reapplied, and only the
     /// writes that never landed actually happen.
+    ///
+    /// Each item may carry its own [`WriteCondition`]
+    /// ([`NodeInput::with_if_version`], [`NodeInput::with_if_absent`]). A
+    /// refused condition is an error like any other: that item writes nothing
+    /// and the batch stops. An empty `if_version` on any item is refused with
+    /// [`RociaDbError::Validation`] before the first item is sent.
     pub async fn put_nodes(
         &self,
         tenant_id: &str,
@@ -1649,12 +1753,79 @@ mod tests {
         build_shortest_path_request, edge_from_response, group_preserving_order,
         next_pagination_cursor, path_from_response,
     };
+    use crate::pb::upstream::v1::put_node_request;
     use crate::pb::upstream::v1::{
         GetEdgeResponse, PathDirection as WirePathDirection, ShortestPathResponse,
     };
-    use crate::{RociaDbError, non_empty, page_request};
+    use crate::{RociaDbError, WriteCondition, non_empty, page_request};
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn node_if_version_and_if_absent_map_to_the_condition_oneof() {
+        let requests = build_put_node_requests(
+            "tenant",
+            "catalog",
+            vec![
+                NodeInput::new("a", json!({})),
+                NodeInput::new("b", json!({})).with_if_version("v1"),
+                NodeInput::new("c", json!({})).with_if_absent(),
+            ],
+        )
+        .expect("build must succeed");
+        let conditions: Vec<_> = requests
+            .into_iter()
+            .map(|request| request.condition)
+            .collect();
+        assert_eq!(
+            conditions,
+            vec![
+                None,
+                Some(put_node_request::Condition::IfVersion("v1".to_string())),
+                Some(put_node_request::Condition::IfAbsent(true)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_node_condition_setter_wins() {
+        assert_eq!(
+            NodeInput::new("a", json!({}))
+                .with_if_absent()
+                .with_if_version("v1")
+                .condition,
+            Some(WriteCondition::IfVersion("v1".to_string()))
+        );
+        assert_eq!(
+            NodeInput::new("a", json!({}))
+                .with_if_version("v1")
+                .with_if_absent()
+                .condition,
+            Some(WriteCondition::IfAbsent)
+        );
+        assert_eq!(NodeInput::new("a", json!({})).condition, None);
+    }
+
+    #[test]
+    fn an_empty_node_if_version_is_a_validation_error_naming_its_item() {
+        let error = build_put_node_requests(
+            "tenant",
+            "catalog",
+            vec![
+                NodeInput::new("a", json!({})),
+                NodeInput::new("b", json!({})).with_if_version(""),
+            ],
+        )
+        .expect_err("an empty version can only come from a server that sends none");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("nodes[1]"),
+            "the error must name the item, got: {error}"
+        );
+    }
 
     fn seen(cursors: &[&str]) -> HashSet<String> {
         cursors.iter().map(|cursor| cursor.to_string()).collect()

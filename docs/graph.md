@@ -49,6 +49,45 @@ Like a document write, `put_node` replaces the node's properties outright
 rather than merging them. The server requires the payload to be a JSON
 **object** — never a scalar or an array.
 
+### Writing a node conditionally
+
+`NodeInput` takes the same two conditions as a document write —
+`with_if_version`, with the version `get_node_versioned` returned, and
+`with_if_absent` — with the same refusals: `is_version_mismatch()` and
+`is_already_exists()`, and nothing written. `put_node` takes none, so a
+single conditional node goes through `put_nodes` as a batch of one:
+
+```rust,no_run
+use rociadb_sdk::NodeInput;
+use serde_json::{Value, json};
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+let read = client
+    .get_node_versioned::<Value>("tenant-1", "catalog", "product:sku-1")
+    .await?;
+if let Some(version) = read.version {
+    client
+        .put_nodes(
+            "tenant-1",
+            "catalog",
+            [NodeInput::new("product:sku-1", json!({"sku": "sku-1", "stock": 4}))
+                .with_if_version(version)],
+        )
+        .await?;
+}
+# Ok(())
+# }
+```
+
+In a larger batch each item carries its own condition, and a refused one
+stops the batch like any other error. [Writing without
+overwriting](documents.md#writing-without-overwriting) has the full
+read-modify-write loop and the rules for its idempotency key; they hold for
+nodes too. A server older than rocia-db 1.1.0 reports no version and writes
+regardless of the condition.
+
 ### Deleting a node
 
 ```rust,no_run

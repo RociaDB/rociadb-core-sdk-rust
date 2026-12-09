@@ -802,6 +802,85 @@ fn invalid_argument(message: impl Into<String>) -> Status {
     status(Code::InvalidArgument, message)
 }
 
+/// The refusal of a write whose `if_version` is no longer the stored version:
+/// `FAILED_PRECONDITION` with the reason `version_mismatch`, the one reason
+/// [`reason_for`] cannot derive from the code.
+fn version_mismatch(message: impl Into<String>) -> Status {
+    let mut status = Status::new(Code::FailedPrecondition, message);
+    status.metadata_mut().insert(
+        "reason",
+        "version_mismatch"
+            .parse()
+            .expect("a reason is always valid ASCII"),
+    );
+    status
+}
+
+/// The version the real server reports for a stored document or node: the
+/// first 16 bytes of the SHA-256 of its JSON, in lowercase hex. A fingerprint
+/// of the content, so equal content has an equal version.
+fn content_version(json: &[u8]) -> String {
+    sha256(json)[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A write condition as the server judges it. One type for the two generated
+/// `oneof`s, `PutDoc`'s and `PutNode`'s, which differ only in name.
+enum WriteCondition<'a> {
+    IfVersion(&'a str),
+    IfAbsent(bool),
+}
+
+impl<'a> From<&'a pb::put_doc_request::Condition> for WriteCondition<'a> {
+    fn from(condition: &'a pb::put_doc_request::Condition) -> Self {
+        match condition {
+            pb::put_doc_request::Condition::IfVersion(version) => Self::IfVersion(version),
+            pb::put_doc_request::Condition::IfAbsent(absent) => Self::IfAbsent(*absent),
+        }
+    }
+}
+
+impl<'a> From<&'a pb::put_node_request::Condition> for WriteCondition<'a> {
+    fn from(condition: &'a pb::put_node_request::Condition) -> Self {
+        match condition {
+            pb::put_node_request::Condition::IfVersion(version) => Self::IfVersion(version),
+            pb::put_node_request::Condition::IfAbsent(absent) => Self::IfAbsent(*absent),
+        }
+    }
+}
+
+/// Judge a write condition against what is stored, as the server does — after
+/// the replay check, so a replay of a write that landed is absorbed whatever
+/// its condition says by now. An `Err` means nothing may be written, and no
+/// idempotency marker either.
+fn judge_condition(
+    condition: Option<WriteCondition<'_>>,
+    stored: Option<&Vec<u8>>,
+) -> Result<(), Status> {
+    match condition {
+        None => Ok(()),
+        Some(WriteCondition::IfVersion("")) => {
+            Err(invalid_argument("if_version must not be empty"))
+        }
+        Some(WriteCondition::IfAbsent(false)) => Err(invalid_argument("if_absent must be true")),
+        Some(WriteCondition::IfVersion(expected)) => {
+            if stored.map(|json| content_version(json)).as_deref() == Some(expected) {
+                Ok(())
+            } else {
+                Err(version_mismatch(
+                    "if_version does not match the stored version",
+                ))
+            }
+        }
+        Some(WriteCondition::IfAbsent(true)) => match stored {
+            None => Ok(()),
+            Some(_) => Err(already_exists("the id is already taken")),
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared plumbing
 // ---------------------------------------------------------------------------
@@ -1168,6 +1247,14 @@ impl DocumentService for FakeService {
         if state.absorbs_replay(&marker) {
             return Ok(Response::new(()));
         }
+        // A 1.0 server does not know the field: prost skips it unread.
+        if !state.rocia_db_1_0 {
+            let stored = state
+                .documents
+                .get(&(request.tenant_id.clone(), request.collection.clone()))
+                .and_then(|collection| collection.get(&request.id));
+            judge_condition(request.condition.as_ref().map(Into::into), stored)?;
+        }
         state.register(&request.tenant_id);
         state
             .documents
@@ -1191,10 +1278,12 @@ impl DocumentService for FakeService {
             .and_then(|collection| collection.get(&request.id))
             .cloned()
             .ok_or_else(|| not_found(format!("document {} not found", request.id)))?;
-        Ok(Response::new(pb::GetDocResponse {
-            json,
-            version: String::new(),
-        }))
+        let version = if state.rocia_db_1_0 {
+            String::new()
+        } else {
+            content_version(&json)
+        };
+        Ok(Response::new(pb::GetDocResponse { json, version }))
     }
 
     async fn delete_doc(
@@ -1407,6 +1496,13 @@ impl GraphService for FakeService {
         if state.absorbs_replay(&marker) {
             return Ok(Response::new(()));
         }
+        if !state.rocia_db_1_0 {
+            let stored = state
+                .nodes
+                .get(&(request.tenant_id.clone(), request.graph.clone()))
+                .and_then(|graph| graph.get(&request.node_id));
+            judge_condition(request.condition.as_ref().map(Into::into), stored)?;
+        }
         state.register(&request.tenant_id);
         state
             .nodes
@@ -1430,10 +1526,12 @@ impl GraphService for FakeService {
             .and_then(|graph| graph.get(&request.node_id))
             .cloned()
             .ok_or_else(|| not_found(format!("node {} not found", request.node_id)))?;
-        Ok(Response::new(pb::GetNodeResponse {
-            json,
-            version: String::new(),
-        }))
+        let version = if state.rocia_db_1_0 {
+            String::new()
+        } else {
+            content_version(&json)
+        };
+        Ok(Response::new(pb::GetNodeResponse { json, version }))
     }
 
     async fn add_edge(&self, request: Request<pb::AddEdgeRequest>) -> Result<Response<()>, Status> {
