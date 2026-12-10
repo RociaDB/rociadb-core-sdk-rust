@@ -67,7 +67,7 @@ unreleased change, depend on a checkout or on git:
 ```toml
 [dependencies]
 rociadb-sdk = { path = "../rociadb-core-sdk-rust" }
-# or: rociadb-sdk = { git = "https://github.com/RociaDB/rociadb-core-sdk-rust", tag = "v2.0.0" }
+# or: rociadb-sdk = { git = "https://github.com/RociaDB/rociadb-core-sdk-rust", tag = "v2.1.0" }
 ```
 
 For a runnable project that wires the SDK up end to end, see
