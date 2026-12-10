@@ -8,8 +8,8 @@
 mod support;
 
 use rociadb_sdk::{
-    Bytes, FileStreamUploadOptions, FileUploadOptions, RociaDbBuilder, RociaDbError, UploadRequest,
-    WriteOptions,
+    Bytes, DownloadRange, FileStreamUploadOptions, FileUploadOptions, RociaDbBuilder, RociaDbError,
+    UploadRequest, WriteOptions,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -963,4 +963,57 @@ async fn client_debug_names_the_host_and_never_the_token_or_the_secret() {
     // And the same for the builder that produced it.
     let rendered = format!("{builder:?}");
     assert!(!rendered.contains(SECRET), "got: {rendered}");
+}
+
+#[tokio::test]
+async fn download_file_range_refreshes_once_on_unauthenticated() {
+    let idp = MockIdp::start().await;
+    let server = FakeServer::start().await;
+    let client = server.authenticated_client(&idp).await;
+    let bytes = payload(70_000); // more than one download chunk
+    client
+        .upload_file(
+            TENANT,
+            BUCKET,
+            "ranged.bin",
+            bytes.clone(),
+            FileUploadOptions::new(),
+        )
+        .await
+        .expect("seeding must succeed");
+    server.clear_calls();
+
+    server.fail_next("Download", 1, Code::Unauthenticated);
+    let mut stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "ranged.bin",
+            DownloadRange::new().with_offset(65_000),
+        )
+        .await
+        .expect("the replayed range must open transparently");
+    let mut received = Vec::new();
+    while let Some(message) = stream.message().await.expect("the stream must complete") {
+        received.extend_from_slice(&message.chunk);
+    }
+    assert_eq!(received, bytes[65_000..]);
+
+    assert_eq!(idp.requests(), 2, "one refresh for the rejected call");
+    let downloads = server.calls_for("Download");
+    assert_eq!(downloads.len(), 2, "the call is issued exactly twice");
+    let carried: Vec<Option<&str>> = downloads
+        .iter()
+        .map(|call| call.authorization.as_deref())
+        .collect();
+    assert_eq!(
+        carried,
+        vec![Some("Bearer token-1"), Some("Bearer token-2")]
+    );
+    assert!(
+        downloads
+            .iter()
+            .all(|call| call.field("offset") == &json!(65_000)),
+        "the replay carries the same range"
+    );
 }

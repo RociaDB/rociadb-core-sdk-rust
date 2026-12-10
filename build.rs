@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // set, and with it every comment. That is deliberate: the canonical
     // `.proto` is mirrored byte for byte from the server repository, comments
     // included, and those comments are written in French. Carried through,
-    // they would become rustdoc on the generated types — and four of those
+    // they would become rustdoc on the generated types — and three of those
     // types are re-exported at the crate root, so the text would ship on
     // docs.rs. The English documentation attached below is the single source
     // of truth for callers; the `.proto` stays the source of truth for the
@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // separate modules rather than shared.
     //
     // What a consumer pays for a pass whose output they never compile: one
-    // more prost/tonic codegen run over a single 380-line `.proto`, and ~100 KB
+    // more prost/tonic codegen run over a single `.proto`, and ~100 KB
     // written under `target/`. The whole build script — the `protox` compile
     // and both passes — measures around 150 ms, so this is a few tens of
     // milliseconds once per `cargo build` of this crate, against a `tonic` and
@@ -143,12 +143,6 @@ const DOCS: &[(&str, &str)] = &[
          [`RociaDbClient::list_collections`](crate::RociaDbClient::list_collections).",
     ),
     (
-        ".rocia.v1.Neighbor",
-        "One graph neighbor: the node reached and the edge that reaches it. Returned by \
-         [`RociaDbClient::neighbors_out`](crate::RociaDbClient::neighbors_out) and \
-         [`RociaDbClient::neighbors_in`](crate::RociaDbClient::neighbors_in).",
-    ),
-    (
         ".rocia.v1.UploadRequest",
         "One message of a file-upload stream. The first message of a stream carries the file \
          metadata (`size_bytes`, `content_type`, `checksum`) and may carry a first `chunk`; every \
@@ -178,17 +172,6 @@ const FIELD_DOCS: &[(&str, &str)] = &[
         "Number of documents the collection holds. Read from a counter the server maintains on \
          every write, so it costs nothing to report; it describes the same instant as the page it \
          arrives with, and nothing is promised from one call to the next.",
-    ),
-    (
-        ".rocia.v1.Neighbor.node_id",
-        "Id of the neighboring node: the edge's `to` for an outgoing read, its `from` for an \
-         incoming one.",
-    ),
-    (
-        ".rocia.v1.Neighbor.edge_id",
-        "Id of the edge connecting the queried node to `node_id`. Pass it to \
-         [`RociaDbClient::get_edge`](crate::RociaDbClient::get_edge) to read the edge's own \
-         properties.",
     ),
     (
         ".rocia.v1.UploadRequest.tenant_id",

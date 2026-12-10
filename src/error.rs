@@ -413,7 +413,8 @@ impl RociaDbError {
     ///
     /// For most errors it is the snake_case name of the gRPC code returned
     /// alongside it — `invalid_argument`, `not_found`, `already_exists`,
-    /// `permission_denied`, `unauthenticated`, `internal` — and there
+    /// `permission_denied`, `unauthenticated`, `out_of_range`, `internal` —
+    /// and there
     /// branching on `reason()` partitions errors no differently than
     /// branching on [`Self::code`] (or the `is_*` predicates) already does.
     /// [`tonic::Code::Aborted`] carries `"conflict"` rather than `"aborted"`;
@@ -424,11 +425,13 @@ impl RociaDbError {
     ///
     /// | Code | `reason` | Replay? |
     /// | ---- | -------- | ------- |
+    /// | `FAILED_PRECONDITION` | `version_mismatch` | not as is: read again, then decide — see [`Self::is_version_mismatch`] |
     /// | `FAILED_PRECONDITION` | `tenant_purging` | no: the tenant is being erased |
     /// | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | no: the installation is being decommissioned, on every node |
     /// | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | not as is: free space first |
     /// | `RESOURCE_EXHAUSTED` | `disk_full` | not as is: an operator has to add space |
     /// | `RESOURCE_EXHAUSTED` | `path_budget_exhausted` | not as is: narrow the [`shortest_path`](crate::RociaDbClient::shortest_path) search |
+    /// | `UNAVAILABLE` | `range_index_building` | yes, later — or add an `Eq`, `In` or `Contains` filter to the [`query_documents`](crate::RociaDbClient::query_documents) |
     /// | `UNAVAILABLE` | `write_timeout`, `storage_unavailable` | yes, spaced, with the same `request_id`: the write may have landed |
     /// | `UNAVAILABLE` | `purge_marks_stale` | yes, spaced, here or on another node |
     ///
@@ -485,9 +488,11 @@ impl RociaDbError {
     }
 
     /// True when the server rejected the call because it would violate a
-    /// uniqueness constraint. The one call in this SDK that can produce
-    /// `ALREADY_EXISTS` is [`crate::RociaDbClient::add_edge`] (and
-    /// [`crate::RociaDbClient::add_edges`]): a `(from, label, to)` triplet
+    /// uniqueness constraint. Two kinds of call produce it. A write under
+    /// [`WriteCondition::IfAbsent`](crate::WriteCondition::IfAbsent) gets it
+    /// when the id is already taken, and wrote nothing. And
+    /// [`crate::RociaDbClient::add_edge`] (and
+    /// [`crate::RociaDbClient::add_edges`]) gets it because a `(from, label, to)` triplet
     /// names at most one edge, since the adjacency index is keyed by the
     /// triplet rather than by `edge_id`, so adding a second edge over a
     /// triplet another edge already holds fails this way. This is expected
@@ -499,6 +504,32 @@ impl RociaDbError {
     /// already-successful `add_edge` harmless.
     pub fn is_already_exists(&self) -> bool {
         self.code() == Some(tonic::Code::AlreadyExists)
+    }
+
+    /// True when a conditional write was refused because the stored item no
+    /// longer has the version the write named: `FAILED_PRECONDITION` with the
+    /// reason `version_mismatch`. A
+    /// [`download_file_range`](crate::RociaDbClient::download_file_range)
+    /// pinned with [`DownloadRange::with_if_version`](crate::DownloadRange::with_if_version)
+    /// fails the same way when the file was replaced since its version was
+    /// read: what was received of it belongs to no current file, so start
+    /// the download over.
+    ///
+    /// Someone else wrote the item since it was read — or deleted it. The
+    /// refused write wrote nothing, and replaying it as is fails the same way:
+    /// read the item again with
+    /// [`get_document_versioned`](crate::RociaDbClient::get_document_versioned)
+    /// or [`get_node_versioned`](crate::RociaDbClient::get_node_versioned),
+    /// decide what the write should be now, and send it with the new version.
+    /// The server does not keep the refused call's `request_id`, so that new
+    /// attempt may reuse it. See
+    /// [`WriteCondition::IfVersion`](crate::WriteCondition::IfVersion).
+    ///
+    /// Only the reason sets this apart from the other `FAILED_PRECONDITION`s,
+    /// a tenant or an installation being purged, which no new read can fix.
+    pub fn is_version_mismatch(&self) -> bool {
+        self.code() == Some(tonic::Code::FailedPrecondition)
+            && self.reason() == Some("version_mismatch")
     }
 
     /// True when the server reports a transient storage conflict that the
@@ -515,15 +546,32 @@ impl RociaDbError {
     /// [`crate::RociaDbClient::list_documents`],
     /// [`crate::RociaDbClient::query_documents`], or
     /// [`crate::RociaDbClient::search_documents`] just as it can on a
-    /// write. On [`crate::RociaDbClient::put_document`] and
+    /// write. On [`crate::RociaDbClient::put_document`],
+    /// [`crate::RociaDbClient::batch_put_documents`] and
     /// [`crate::RociaDbClient::delete_document`] it surfaces only after the
     /// server's own five internal retries are exhausted; every other write
     /// — [`crate::RociaDbClient::put_node`],
+    /// [`crate::RociaDbClient::delete_node`],
     /// [`crate::RociaDbClient::add_edge`],
     /// [`crate::RociaDbClient::delete_edge`],
     /// [`crate::RociaDbClient::upload_file`],
     /// [`crate::RociaDbClient::delete_file`] — has no such cushion and can
     /// return it on the very first conflict.
+    ///
+    /// Since rocia-db 1.1.0, an [`add_edge`](crate::RociaDbClient::add_edge)
+    /// on `tikv` holds a lock on both its endpoint nodes until it commits, so
+    /// that a concurrent [`delete_node`](crate::RociaDbClient::delete_node)
+    /// cannot leave an edge to a node that is gone. The conflict cuts both
+    /// ways: of an edge write and an overlapping write to one of its
+    /// endpoints — [`put_node`](crate::RociaDbClient::put_node),
+    /// [`put_nodes`](crate::RociaDbClient::put_nodes), the node binding of
+    /// [`put_document`](crate::RociaDbClient::put_document),
+    /// [`delete_node`](crate::RociaDbClient::delete_node) — whichever
+    /// commits second fails with `ABORTED`, so a node write can now meet it
+    /// where it did not on 1.0. The busier the node, the likelier — see
+    /// `docs/errors-and-retries.md` for retrying an
+    /// [`add_edges`](crate::RociaDbClient::add_edges) around one, including
+    /// for long enough to outlast the request lease below.
     ///
     /// The same code also covers a concurrent duplicate of a call carrying
     /// a `request_id` that is still in flight: the server cannot yet say
@@ -573,6 +621,7 @@ impl RociaDbError {
     /// empty page for an empty (or unknown) collection, graph or bucket
     /// rather than this status; and the deletes are idempotent, so
     /// [`delete_document`](crate::RociaDbClient::delete_document),
+    /// [`delete_node`](crate::RociaDbClient::delete_node),
     /// [`delete_edge`](crate::RociaDbClient::delete_edge) and
     /// [`delete_file`](crate::RociaDbClient::delete_file) succeed on
     /// something already gone instead of reporting it missing.
@@ -714,6 +763,21 @@ mod tests {
             reason.parse::<MetadataValue<_>>().expect("ascii reason"),
         );
         status
+    }
+
+    #[test]
+    fn is_version_mismatch_needs_both_the_code_and_the_reason() {
+        let error = |code, reason| RociaDbError::Status {
+            operation: "failed to upsert document",
+            status: status_with_reason(code, "refused", reason),
+        };
+        assert!(error(Code::FailedPrecondition, "version_mismatch").is_version_mismatch());
+        assert!(
+            !error(Code::FailedPrecondition, "tenant_purging").is_version_mismatch(),
+            "a purge is FAILED_PRECONDITION too, and no new read fixes it"
+        );
+        assert!(!error(Code::AlreadyExists, "already_exists").is_version_mismatch());
+        assert!(!RociaDbError::validation("x").is_version_mismatch());
     }
 
     #[test]

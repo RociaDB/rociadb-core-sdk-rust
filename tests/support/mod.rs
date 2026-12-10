@@ -273,6 +273,10 @@ pub struct StoredFile {
     pub checksum: Vec<u8>,
     pub created_at: String,
     pub updated_at: String,
+    /// The published generation `Stat` reports as `version`: twenty digits,
+    /// like the real server's, and new on every committed upload, identical
+    /// bytes included.
+    pub version: String,
 }
 
 /// One applied write's idempotency marker, keyed exactly as the wire contract
@@ -342,6 +346,9 @@ struct State {
     applied_requests: BTreeSet<RequestMarker>,
     /// Scripted failures, oldest first, per RPC.
     failures: HashMap<String, VecDeque<Code>>,
+    /// Set by [`FakeServer::land_next_then_fail`]: failures answered *after*
+    /// the write landed, without its key being kept, oldest first, per RPC.
+    landed_failures: HashMap<String, VecDeque<Code>>,
     /// Bearer tokens the server accepts, or `None` for "any, including none at
     /// all" — the default, which is what every test that is not about
     /// authentication wants. See [`FakeServer::accept_only_tokens`].
@@ -363,7 +370,8 @@ struct State {
     /// successfully and then dies — and that is precisely the shape a caller
     /// of `download_file_verified_to` has to survive, since it has already
     /// written those chunks to the caller's writer by then.
-    download_chunk_failure: Option<(usize, Code)>,
+    /// The third element counts the `Download`s still to tear.
+    download_chunk_failure: Option<(usize, Code, usize)>,
     /// Set by [`FakeServer::fail_upload_before_reading`]: reject `Upload`
     /// without consuming its request stream at all.
     ///
@@ -381,6 +389,12 @@ struct State {
     /// Set by [`FakeServer::ignore_path_steps`], after which `ShortestPath`
     /// answers as a server that does not know `steps`: as if there were none.
     ignore_path_steps: bool,
+    /// Set by [`FakeServer::act_as_rocia_db_1_0`]: answer as a rocia-db 1.0
+    /// server, which predates every field and RPC rocia-db 1.1.0 added.
+    rocia_db_1_0: bool,
+    /// Generations handed out to committed uploads so far, across every file:
+    /// the next upload publishes generation `file_generations + 1`.
+    file_generations: u64,
 }
 
 /// The four service implementations, sharing one store.
@@ -559,6 +573,20 @@ impl FakeServer {
         }
     }
 
+    /// Let the next `rpc` write land, then answer it with `code` and keep no
+    /// record of its `request_id` — what the real server does when a write
+    /// commits but its storage write is abandoned as timed out
+    /// (`UNAVAILABLE`, `write_timeout`), or when recording the key as done
+    /// fails: the key is let go, so the next call under it runs afresh.
+    /// Only `PutDoc` consults it.
+    pub fn land_next_then_fail(&self, rpc: &str, code: Code) {
+        self.lock()
+            .landed_failures
+            .entry(rpc.to_string())
+            .or_default()
+            .push_back(code);
+    }
+
     /// Sleep `delay` before answering any call of `rpc`.
     pub fn delay(&self, rpc: &str, delay: Duration) {
         self.lock().delays.insert(rpc.to_string(), delay);
@@ -630,7 +658,13 @@ impl FakeServer {
     /// `chunks` of 0 fails before any chunk, which is still distinct from a
     /// rejected opening call: the stream opened.
     pub fn fail_download_after_chunks(&self, chunks: usize, code: Code) {
-        self.lock().download_chunk_failure = Some((chunks, code));
+        self.fail_downloads_after_chunks(1, chunks, code);
+    }
+
+    /// Like [`FakeServer::fail_download_after_chunks`], for each of the next
+    /// `times` downloads: a link that keeps breaking.
+    pub fn fail_downloads_after_chunks(&self, times: usize, chunks: usize, code: Code) {
+        self.lock().download_chunk_failure = (times > 0).then_some((chunks, code, times));
     }
 
     /// Make `ShortestPath` behave as a rocia-db server older than 1.1.0-rc.2,
@@ -644,6 +678,32 @@ impl FakeServer {
     /// with its steps: they did reach the server, which is the point.
     pub fn ignore_path_steps(&self) {
         self.lock().ignore_path_steps = true;
+    }
+
+    /// From now on, answer as a rocia-db 1.0 server would to a client of the
+    /// 1.1.0 contract: `DeleteNode`, `BatchGetDoc` and `BatchPutDoc` are
+    /// `UNIMPLEMENTED`; the four comparison operators are `INVALID_ARGUMENT`;
+    /// every `version` comes back empty; and the request fields 1.1.0 added —
+    /// write conditions, download ranges, neighbor payload flags — are
+    /// ignored, as prost skips a field number it does not know.
+    ///
+    /// Lasts for the rest of the test. It is what lets a test check the
+    /// documented older-server behaviour, which no 1.1 server can show.
+    pub fn act_as_rocia_db_1_0(&self) {
+        self.lock().rocia_db_1_0 = true;
+    }
+
+    /// Remove a node and leave its edges in place, as a server older than
+    /// the cascade of `DeleteNode` could: what remains are orphan edges,
+    /// whose neighbor rocia-db 1.1.0 lists without a node payload.
+    pub fn remove_node_leaving_its_edges(&self, tenant: &str, graph: &str, node_id: &str) {
+        if let Some(nodes) = self
+            .lock()
+            .nodes
+            .get_mut(&(tenant.to_string(), graph.to_string()))
+        {
+            nodes.remove(node_id);
+        }
     }
 
     /// Reject the next `Upload` with `code` without reading its request stream.
@@ -736,7 +796,7 @@ impl Drop for FakeServer {
 
 /// The `reason` trailing metadata the real server attaches to a status.
 ///
-/// Six of the seven values are the snake_case name of the code;
+/// Seven of the eight values are the snake_case name of the code;
 /// [`Code::Aborted`] is the exception and reads `conflict`. Codes the server
 /// never produces itself (`UNAVAILABLE` is the transport's, not the
 /// application's) carry no reason, so a test scripting one sees exactly what
@@ -749,6 +809,7 @@ pub fn reason_for(code: Code) -> Option<&'static str> {
         Code::PermissionDenied => Some("permission_denied"),
         Code::Unauthenticated => Some("unauthenticated"),
         Code::Aborted => Some("conflict"),
+        Code::OutOfRange => Some("out_of_range"),
         Code::Internal => Some("internal"),
         _ => None,
     }
@@ -777,6 +838,135 @@ fn already_exists(message: impl Into<String>) -> Status {
 
 fn invalid_argument(message: impl Into<String>) -> Status {
     status(Code::InvalidArgument, message)
+}
+
+/// The refusal of a write whose `if_version` is no longer the stored version:
+/// `FAILED_PRECONDITION` with the reason `version_mismatch`, the one reason
+/// [`reason_for`] cannot derive from the code.
+fn version_mismatch(message: impl Into<String>) -> Status {
+    let mut status = Status::new(Code::FailedPrecondition, message);
+    status.metadata_mut().insert(
+        "reason",
+        "version_mismatch"
+            .parse()
+            .expect("a reason is always valid ASCII"),
+    );
+    status
+}
+
+/// The version the real server reports for a stored document or node: the
+/// first 16 bytes of the SHA-256 of its JSON, in lowercase hex. A fingerprint
+/// of the content, so equal content has an equal version.
+fn content_version(json: &[u8]) -> String {
+    sha256(json)[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A write condition as the server judges it. One type for the two generated
+/// `oneof`s, `PutDoc`'s and `PutNode`'s, which differ only in name.
+enum WriteCondition<'a> {
+    IfVersion(&'a str),
+    IfAbsent(bool),
+}
+
+impl<'a> From<&'a pb::put_doc_request::Condition> for WriteCondition<'a> {
+    fn from(condition: &'a pb::put_doc_request::Condition) -> Self {
+        match condition {
+            pb::put_doc_request::Condition::IfVersion(version) => Self::IfVersion(version),
+            pb::put_doc_request::Condition::IfAbsent(absent) => Self::IfAbsent(*absent),
+        }
+    }
+}
+
+impl<'a> From<&'a pb::batch_put_doc_item::Condition> for WriteCondition<'a> {
+    fn from(condition: &'a pb::batch_put_doc_item::Condition) -> Self {
+        match condition {
+            pb::batch_put_doc_item::Condition::IfVersion(version) => Self::IfVersion(version),
+            pb::batch_put_doc_item::Condition::IfAbsent(absent) => Self::IfAbsent(*absent),
+        }
+    }
+}
+
+/// The real server's default `limits.max_batch_docs`: the most documents a
+/// `BatchGetDoc` or `BatchPutDoc` may name.
+const MAX_BATCH_DOCS: usize = 100;
+
+/// Prefix a refusal with the rank of the batch document it concerns, as the
+/// server does, keeping the code and the `reason` that document's own `PutDoc`
+/// would have had.
+fn for_batch_item(status: Status, index: usize) -> Status {
+    let mut prefixed = Status::new(
+        status.code(),
+        format!("docs[{index}]: {}", status.message()),
+    );
+    *prefixed.metadata_mut() = status.metadata().clone();
+    prefixed
+}
+
+/// The checks the server makes on a batch's list of documents before reading
+/// or writing any: not empty, not over the ceiling, no document named twice.
+fn validate_batch<'a>(
+    docs: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Status> {
+    if docs.len() == 0 {
+        return Err(invalid_argument("docs must not be empty"));
+    }
+    if docs.len() > MAX_BATCH_DOCS {
+        return Err(invalid_argument(format!(
+            "docs holds {} documents, over limits.max_batch_docs ({MAX_BATCH_DOCS})",
+            docs.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, doc) in docs.enumerate() {
+        if !seen.insert(doc) {
+            return Err(invalid_argument(format!(
+                "docs[{index}]: names a document already in the batch"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl<'a> From<&'a pb::put_node_request::Condition> for WriteCondition<'a> {
+    fn from(condition: &'a pb::put_node_request::Condition) -> Self {
+        match condition {
+            pb::put_node_request::Condition::IfVersion(version) => Self::IfVersion(version),
+            pb::put_node_request::Condition::IfAbsent(absent) => Self::IfAbsent(*absent),
+        }
+    }
+}
+
+/// Judge a write condition against what is stored, as the server does — after
+/// the replay check, so a replay of a write that landed is absorbed whatever
+/// its condition says by now. An `Err` means nothing may be written, and no
+/// idempotency marker either.
+fn judge_condition(
+    condition: Option<WriteCondition<'_>>,
+    stored: Option<&Vec<u8>>,
+) -> Result<(), Status> {
+    match condition {
+        None => Ok(()),
+        Some(WriteCondition::IfVersion("")) => {
+            Err(invalid_argument("if_version must not be empty"))
+        }
+        Some(WriteCondition::IfAbsent(false)) => Err(invalid_argument("if_absent must be true")),
+        Some(WriteCondition::IfVersion(expected)) => {
+            if stored.map(|json| content_version(json)).as_deref() == Some(expected) {
+                Ok(())
+            } else {
+                Err(version_mismatch(
+                    "if_version does not match the stored version",
+                ))
+            }
+        }
+        Some(WriteCondition::IfAbsent(true)) => match stored {
+            None => Ok(()),
+            Some(_) => Err(already_exists("the id is already taken")),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +1093,11 @@ impl State {
 
     /// Neighbors of `node_id` over `label`, keyed by edge id — which is also
     /// the pagination order, since the edges are held in a `BTreeMap`.
+    ///
+    /// `include_nodes` and `include_edges` fill the payloads as rocia-db 1.1.0
+    /// does, from the same locked state as the page: the neighbor's stored
+    /// node JSON — `None` for an orphan edge, whose node is gone — and the
+    /// edge's own properties. A 1.0 server never fills them.
     fn neighbors(
         &self,
         tenant_id: &str,
@@ -910,9 +1105,14 @@ impl State {
         node_id: &str,
         label: &str,
         outgoing: bool,
+        (include_nodes, include_edges): (bool, bool),
     ) -> Vec<(String, pb::Neighbor)> {
+        let key = (tenant_id.to_string(), graph.to_string());
+        let include_nodes = include_nodes && !self.rocia_db_1_0;
+        let include_edges = include_edges && !self.rocia_db_1_0;
+        let nodes = self.nodes.get(&key);
         self.edges
-            .get(&(tenant_id.to_string(), graph.to_string()))
+            .get(&key)
             .map(|edges| {
                 edges
                     .iter()
@@ -925,15 +1125,17 @@ impl State {
                             }
                     })
                     .map(|(edge_id, edge)| {
+                        let neighbor = if outgoing { &edge.to } else { &edge.from };
                         (
                             edge_id.clone(),
                             pb::Neighbor {
-                                node_id: if outgoing {
-                                    edge.to.clone()
-                                } else {
-                                    edge.from.clone()
-                                },
+                                node_id: neighbor.clone(),
                                 edge_id: edge_id.clone(),
+                                node_json: nodes
+                                    .and_then(|nodes| nodes.get(neighbor))
+                                    .filter(|_| include_nodes)
+                                    .cloned(),
+                                edge_json: include_edges.then(|| edge.json.clone()),
                             },
                         )
                     })
@@ -1056,7 +1258,73 @@ fn matches_filter(document: &Value, filter: &pb::QueryFilter) -> Result<bool, St
         pb::QueryOperator::Unspecified => {
             return Err(invalid_argument("query operator must be specified"));
         }
+        pb::QueryOperator::Gt => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_gt)
+        }
+        pb::QueryOperator::Gte => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_ge)
+        }
+        pb::QueryOperator::Lt => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_lt)
+        }
+        pb::QueryOperator::Lte => {
+            compare_same_type(&field, values.first()).is_some_and(Ordering::is_le)
+        }
     })
+}
+
+/// Whether `operator` is one of the four comparisons 1.1.0 added.
+fn is_comparison(operator: i32) -> bool {
+    [
+        pb::QueryOperator::Gt,
+        pb::QueryOperator::Gte,
+        pb::QueryOperator::Lt,
+        pb::QueryOperator::Lte,
+    ]
+    .iter()
+    .any(|comparison| *comparison as i32 == operator)
+}
+
+/// Refuse a filter before any document is read, as the server does: a
+/// comparison is `INVALID_ARGUMENT` on a 1.0 server, and on a 1.1 one unless
+/// it carries exactly one bound that is a number or a string.
+fn validate_filter(filter: &pb::QueryFilter, rocia_db_1_0: bool) -> Result<(), Status> {
+    if !is_comparison(filter.operator) {
+        return Ok(());
+    }
+    if rocia_db_1_0 {
+        return Err(invalid_argument(format!(
+            "unknown query operator {}",
+            filter.operator
+        )));
+    }
+    let bound = match filter.values_json.as_slice() {
+        [bound] => serde_json::from_slice::<Value>(bound)
+            .map_err(|error| invalid_argument(format!("bound is not JSON: {error}")))?,
+        _ => return Err(invalid_argument("a comparison takes exactly one bound")),
+    };
+    if bound.is_number() || bound.is_string() {
+        Ok(())
+    } else {
+        Err(invalid_argument(
+            "a comparison bound is a number or a string",
+        ))
+    }
+}
+
+/// The server's comparison rule: numbers against numbers as `f64`, strings
+/// against strings byte by byte, and nothing across types — `None` then, so
+/// no comparison matches.
+fn compare_same_type(field: &Value, bound: Option<&Value>) -> Option<Ordering> {
+    match (field, bound?) {
+        (Value::Number(field), Value::Number(bound)) => {
+            field.as_f64()?.partial_cmp(&bound.as_f64()?)
+        }
+        (Value::String(field), Value::String(bound)) => {
+            Some(field.as_bytes().cmp(bound.as_bytes()))
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,12 +1345,30 @@ impl DocumentService for FakeService {
         if state.absorbs_replay(&marker) {
             return Ok(Response::new(()));
         }
+        // A 1.0 server does not know the field: prost skips it unread.
+        if !state.rocia_db_1_0 {
+            let stored = state
+                .documents
+                .get(&(request.tenant_id.clone(), request.collection.clone()))
+                .and_then(|collection| collection.get(&request.id));
+            judge_condition(request.condition.as_ref().map(Into::into), stored)?;
+        }
         state.register(&request.tenant_id);
         state
             .documents
             .entry((request.tenant_id, request.collection))
             .or_default()
             .insert(request.id, request.json);
+        if let Some(code) = state
+            .landed_failures
+            .get_mut("PutDoc")
+            .and_then(VecDeque::pop_front)
+        {
+            return Err(status(
+                code,
+                "scripted PutDoc failure after the write landed",
+            ));
+        }
         state.mark_applied(marker);
         Ok(Response::new(()))
     }
@@ -1100,7 +1386,12 @@ impl DocumentService for FakeService {
             .and_then(|collection| collection.get(&request.id))
             .cloned()
             .ok_or_else(|| not_found(format!("document {} not found", request.id)))?;
-        Ok(Response::new(pb::GetDocResponse { json }))
+        let version = if state.rocia_db_1_0 {
+            String::new()
+        } else {
+            content_version(&json)
+        };
+        Ok(Response::new(pb::GetDocResponse { json, version }))
     }
 
     async fn delete_doc(
@@ -1194,6 +1485,9 @@ impl DocumentService for FakeService {
         self.enter_unary("QueryDoc", &request).await?;
         let request = request.into_inner();
         let state = self.lock();
+        for filter in &request.filters {
+            validate_filter(filter, state.rocia_db_1_0)?;
+        }
         let mut matching: Vec<(String, Vec<u8>)> = Vec::new();
         if let Some(collection) = state
             .documents
@@ -1274,6 +1568,101 @@ impl DocumentService for FakeService {
             page: page_response(next_cursor),
         }))
     }
+
+    async fn batch_get_doc(
+        &self,
+        request: Request<pb::BatchGetDocRequest>,
+    ) -> Result<Response<pb::BatchGetDocResponse>, Status> {
+        self.enter_unary("BatchGetDoc", &request).await?;
+        let request = request.into_inner();
+        let state = self.lock();
+        if state.rocia_db_1_0 {
+            return Err(Status::unimplemented("BatchGetDoc"));
+        }
+        validate_batch(
+            request
+                .docs
+                .iter()
+                .map(|doc| (doc.collection.as_str(), doc.id.as_str())),
+        )?;
+        let mut response = pb::BatchGetDocResponse::default();
+        for doc in request.docs {
+            let stored = state
+                .documents
+                .get(&(request.tenant_id.clone(), doc.collection.clone()))
+                .and_then(|collection| collection.get(&doc.id));
+            match stored {
+                Some(json) => response.documents.push(pb::BatchDocument {
+                    collection: doc.collection,
+                    id: doc.id,
+                    version: content_version(json),
+                    json: json.clone(),
+                }),
+                None => response.missing.push(doc),
+            }
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn batch_put_doc(
+        &self,
+        request: Request<pb::BatchPutDocRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.enter_unary("BatchPutDoc", &request).await?;
+        let request = request.into_inner();
+        // The target is the ordered list of documents: the same list under the
+        // same key is a replay, another list under it is a new write.
+        let target = request
+            .docs
+            .iter()
+            .map(|doc| format!("{}/{}", doc.collection, doc.id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let marker = request_marker(
+            &request.request_id,
+            "BatchPutDoc",
+            (&request.tenant_id, &target, ""),
+        );
+        let mut state = self.lock();
+        if state.rocia_db_1_0 {
+            return Err(Status::unimplemented("BatchPutDoc"));
+        }
+        validate_batch(
+            request
+                .docs
+                .iter()
+                .map(|doc| (doc.collection.as_str(), doc.id.as_str())),
+        )?;
+        if state.absorbs_replay(&marker) {
+            return Ok(Response::new(()));
+        }
+        // All or nothing: every document is judged before any is written, and
+        // a refusal writes nothing and keeps no marker.
+        for (index, doc) in request.docs.iter().enumerate() {
+            if doc.json.is_empty() {
+                return Err(for_batch_item(
+                    invalid_argument("json must not be empty"),
+                    index,
+                ));
+            }
+            let stored = state
+                .documents
+                .get(&(request.tenant_id.clone(), doc.collection.clone()))
+                .and_then(|collection| collection.get(&doc.id));
+            judge_condition(doc.condition.as_ref().map(Into::into), stored)
+                .map_err(|status| for_batch_item(status, index))?;
+        }
+        state.register(&request.tenant_id);
+        for doc in request.docs {
+            state
+                .documents
+                .entry((request.tenant_id.clone(), doc.collection))
+                .or_default()
+                .insert(doc.id, doc.json);
+        }
+        state.mark_applied(marker);
+        Ok(Response::new(()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,6 +1682,13 @@ impl GraphService for FakeService {
         let mut state = self.lock();
         if state.absorbs_replay(&marker) {
             return Ok(Response::new(()));
+        }
+        if !state.rocia_db_1_0 {
+            let stored = state
+                .nodes
+                .get(&(request.tenant_id.clone(), request.graph.clone()))
+                .and_then(|graph| graph.get(&request.node_id));
+            judge_condition(request.condition.as_ref().map(Into::into), stored)?;
         }
         state.register(&request.tenant_id);
         state
@@ -1317,7 +1713,12 @@ impl GraphService for FakeService {
             .and_then(|graph| graph.get(&request.node_id))
             .cloned()
             .ok_or_else(|| not_found(format!("node {} not found", request.node_id)))?;
-        Ok(Response::new(pb::GetNodeResponse { json }))
+        let version = if state.rocia_db_1_0 {
+            String::new()
+        } else {
+            content_version(&json)
+        };
+        Ok(Response::new(pb::GetNodeResponse { json, version }))
     }
 
     async fn add_edge(&self, request: Request<pb::AddEdgeRequest>) -> Result<Response<()>, Status> {
@@ -1432,6 +1833,7 @@ impl GraphService for FakeService {
             &request.from,
             &request.label,
             true,
+            (request.include_nodes, request.include_edges),
         );
         let (neighbors, next_cursor) = paginate(neighbors, request.page)?;
         Ok(Response::new(pb::NeighborsOutResponse {
@@ -1453,6 +1855,7 @@ impl GraphService for FakeService {
             &request.to,
             &request.label,
             false,
+            (request.include_nodes, request.include_edges),
         );
         let (neighbors, next_cursor) = paginate(neighbors, request.page)?;
         Ok(Response::new(pb::NeighborsInResponse {
@@ -1500,6 +1903,38 @@ impl GraphService for FakeService {
             node_ids,
             page: page_response(next_cursor),
         }))
+    }
+
+    async fn delete_node(
+        &self,
+        request: Request<pb::DeleteNodeRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.enter_unary("DeleteNode", &request).await?;
+        let request = request.into_inner();
+        let marker = request_marker(
+            &request.request_id,
+            "DeleteNode",
+            (&request.tenant_id, &request.graph, &request.node_id),
+        );
+        let mut state = self.lock();
+        if state.rocia_db_1_0 {
+            return Err(Status::unimplemented("DeleteNode"));
+        }
+        if state.absorbs_replay(&marker) {
+            return Ok(Response::new(()));
+        }
+        state.register(&request.tenant_id);
+        let key = (request.tenant_id, request.graph);
+        // The cascade: the node and every edge with it at either end, in one
+        // step under the lock. Idempotent, like every delete on this API.
+        if let Some(graph) = state.nodes.get_mut(&key) {
+            graph.remove(&request.node_id);
+        }
+        if let Some(graph) = state.edges.get_mut(&key) {
+            graph.retain(|_, edge| edge.from != request.node_id && edge.to != request.node_id);
+        }
+        state.mark_applied(marker);
+        Ok(Response::new(()))
     }
 
     async fn shortest_path(
@@ -1929,6 +2364,8 @@ impl FileService for FakeService {
         }
         let now = state.tick();
         state.register(&head.tenant_id);
+        state.file_generations += 1;
+        let version = format!("{:020}", state.file_generations);
         let files = state
             .files
             .entry((head.tenant_id.clone(), head.bucket.clone()))
@@ -1954,6 +2391,7 @@ impl FileService for FakeService {
                 checksum: head.checksum.clone(),
                 created_at,
                 updated_at,
+                version,
             },
         );
         state.mark_applied(marker);
@@ -1967,9 +2405,27 @@ impl FileService for FakeService {
         request: Request<pb::DownloadRequest>,
     ) -> Result<Response<Self::DownloadStream>, Status> {
         self.enter_unary("Download", &request).await?;
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let file = {
             let state = self.lock();
+            if state.rocia_db_1_0 {
+                // Fields 4 to 6 are unknown to a 1.0 server: the whole file.
+                request.offset = 0;
+                request.length = None;
+                request.if_version = None;
+            }
+            // The real server's order: the arguments, then the file, then its
+            // version, then the range against its size.
+            if request.length == Some(0) {
+                return Err(invalid_argument(
+                    "length must be positive; leave it unset to read to the end",
+                ));
+            }
+            if request.if_version.as_deref() == Some("") {
+                return Err(invalid_argument(
+                    "if_version must not be empty; leave it unset to read any version",
+                ));
+            }
             state
                 .files
                 .get(&(request.tenant_id, request.bucket))
@@ -1977,12 +2433,39 @@ impl FileService for FakeService {
                 .cloned()
                 .ok_or_else(|| not_found(format!("file {} not found", request.file_id)))?
         };
-        let mut chunks: Vec<Result<pb::DownloadResponse, Status>> = file
-            .bytes
-            .chunks(DOWNLOAD_CHUNK)
-            .map(|chunk| {
+        // Not a let chain: the crate's MSRV, 1.85, predates them.
+        if request
+            .if_version
+            .as_ref()
+            .is_some_and(|expected| *expected != file.version)
+        {
+            return Err(version_mismatch(
+                "if_version does not match the published version: the file was replaced",
+            ));
+        }
+        let size = file.bytes.len() as u64;
+        if request.offset > size {
+            return Err(status(
+                Code::OutOfRange,
+                format!(
+                    "offset {} is past the end of the file ({size} bytes)",
+                    request.offset
+                ),
+            ));
+        }
+        let end = request.length.map_or(size, |length| {
+            request.offset.saturating_add(length).min(size)
+        });
+        // The stored chunk grid, cut to the range: the first and the last
+        // chunk of a range are shortened to its bounds, the others whole.
+        let (start, end) = (request.offset as usize, end as usize);
+        let mut chunks: Vec<Result<pb::DownloadResponse, Status>> = (0..file.bytes.len())
+            .step_by(DOWNLOAD_CHUNK)
+            .map(|at| (at.max(start), (at + DOWNLOAD_CHUNK).min(end)))
+            .filter(|(from, to)| from < to)
+            .map(|(from, to)| {
                 Ok(pb::DownloadResponse {
-                    chunk: chunk.to_vec(),
+                    chunk: file.bytes[from..to].to_vec(),
                 })
             })
             .collect();
@@ -1990,7 +2473,17 @@ impl FileService for FakeService {
         // Truncating first is what makes the count mean "chunks the caller
         // actually received": `chunks` beyond the file's own length simply
         // means the whole file arrives and then the stream errors.
-        if let Some((deliver, code)) = self.lock().download_chunk_failure.take() {
+        let failure = {
+            let mut state = self.lock();
+            let failure = state.download_chunk_failure.take();
+            if let Some((deliver, code, times)) = failure {
+                if times > 1 {
+                    state.download_chunk_failure = Some((deliver, code, times - 1));
+                }
+            }
+            failure
+        };
+        if let Some((deliver, code, _)) = failure {
             chunks.truncate(deliver);
             chunks.push(Err(Status::new(
                 code,
@@ -2018,6 +2511,11 @@ impl FileService for FakeService {
             checksum: file.checksum.clone(),
             created_at: file.created_at.clone(),
             updated_at: file.updated_at.clone(),
+            version: if state.rocia_db_1_0 {
+                String::new()
+            } else {
+                file.version.clone()
+            },
         }))
     }
 

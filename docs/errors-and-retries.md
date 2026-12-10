@@ -51,7 +51,7 @@ one call.
 | a `ClientTlsConfig` the endpoint rejects | `Config` |
 | a zero `connect_timeout`, `request_timeout` or `max_file_bytes` | `Config` |
 | a failed dial, a DNS failure, a refused connection | `Connection` |
-| a file over `max_file_bytes`, a zero page limit, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
+| a file over `max_file_bytes`, a zero page limit, an empty `if_version`, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
 
 ### `Io`
 
@@ -125,7 +125,8 @@ all three return `None`.
 
 For most errors the `reason` is exactly the snake_case name of the code
 returned alongside it — `invalid_argument`, `not_found`, `already_exists`,
-`permission_denied`, `unauthenticated`, `internal` — so branching on
+`permission_denied`, `unauthenticated`, `out_of_range`, `internal` — so
+branching on
 `reason()` partitions them no differently than branching on `code()`.
 `ABORTED` carries `"conflict"` rather than the `"aborted"` the pattern would
 predict; the naming carries no extra meaning.
@@ -136,11 +137,13 @@ only the `reason` says why — which decides what to do next. Branch on
 
 | Code | `reason` | What happened | Replay? |
 | ---- | -------- | ------------- | ------- |
+| `FAILED_PRECONDITION` | `version_mismatch` | a conditional write named a version the stored item no longer has — written or deleted by someone else since the read. Nothing was written, and the server did not keep the call's `request_id`. Or a `download_file_range` pinned to a file version that a new upload has replaced | **not as is** — read again with `get_document_versioned` / `get_node_versioned`, decide, and write with the new version (`is_version_mismatch()`); for a download, start over from byte 0 with the new version |
 | `FAILED_PRECONDITION` | `tenant_purging` | the operator is erasing this tenant; any call naming it is refused, reads included | **no** — nothing it held will be served again; once the purge ends, the tenant starts over empty on its next write |
 | `FAILED_PRECONDITION` | `installation_purging`, `installation_purged` | the whole installation is being decommissioned | **no**, not here and not on another node of the same installation |
 | `RESOURCE_EXHAUSTED` | `storage_quota_exceeded` | the write would take the installation past `limits.max_storage_bytes`; the message gives usage and quota in bytes | **not as is** — reads, deletes and writes that do not grow still pass, so free space first |
 | `RESOURCE_EXHAUSTED` | `disk_full` | a TiKV store is under its disk reserve and refuses every write, deletes included; reads pass | **not as is** — an operator has to add space |
 | `RESOURCE_EXHAUSTED` | `path_budget_exhausted` | a `shortest_path` search would read more adjacency entries than `limits.max_path_visited` (100 000 by default) | **not as is** — the same request on the same graph fails the same way; narrow it with a label, a lower `max_hops` or fewer waypoints — with steps, a label, or a direction other than `Any`, on each step that has none |
+| `UNAVAILABLE` | `range_index_building` | a `query_documents` whose only indexable filters are comparisons, while the server is still filling its range index after an upgrade | **yes**, later — or add an `Eq`, `In` or `Contains` filter, which the server serves at once |
 | `UNAVAILABLE` | `write_timeout` | a TiKV write did not finish within `purge.write_timeout_ms` (10 s by default) | **yes**, spaced, with the **same `request_id`**: the write may have landed |
 | `UNAVAILABLE` | `storage_unavailable` | the storage cluster did not answer — PD unreachable or leaderless, a store unreachable — after up to about thirty seconds | **yes**, spaced, with the **same `request_id`**: the write may have landed |
 | `UNAVAILABLE` | `purge_marks_stale` | this node has not been able to re-read the purge marks for too long and serves nothing until it does | **yes**, spaced, here or on another node |
@@ -188,7 +191,8 @@ let document = match outcome {
 | `is_permission_denied()` | `PERMISSION_DENIED` | valid token, missing scope — a write with a read-only token, or any call at all, reads included, with a token from the server's `admin` account: final, a refresh will not help |
 | `is_not_found()` | `NOT_FOUND` | every single-item read can return it, and so can `add_edge` when an endpoint node is missing, and `shortest_path` when `from`, `to` or a waypoint is not a node. Listings return an empty page instead, and the deletes are idempotent, so neither ever reports it |
 | `is_invalid_argument()` | `INVALID_ARGUMENT` | a rule only the server knows; retrying changes nothing |
-| `is_already_exists()` | `ALREADY_EXISTS` | in this SDK, only `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule |
+| `is_already_exists()` | `ALREADY_EXISTS` | `add_edge` / `add_edges`, from the `(from, label, to)` uniqueness rule, and a write under `with_if_absent()` whose id is taken |
+| `is_version_mismatch()` | `FAILED_PRECONDITION`, reason `version_mismatch` | a write under `with_if_version()` whose version is no longer the stored one: nothing was written; read again, then decide. Also a `download_file_range` pinned with `DownloadRange::with_if_version` to a file replaced since: start the download over |
 | `is_aborted()` | `ABORTED` | a transient storage conflict the caller is expected to replay — below |
 
 ## `ABORTED`: the code every caller must replay
@@ -201,15 +205,17 @@ succeed moments later.
 **It is not limited to writes.** On the `tikv` storage backend a write
 conflict is only one of three causes — a lock held by a concurrent
 transaction and a region error are the other two — and both of those can
-surface on *any* call, reads included: `get_document`, `list_documents`,
-`query_documents`, `search_documents`, `list_collections` and
-`download_file` can all return it. A retry policy that wraps only mutating
+surface on *any* call, reads included: `get_document`,
+`batch_get_documents`, `list_documents`, `query_documents`,
+`search_documents`, `list_collections`, `download_file` and
+`download_file_range` can all return it. A retry policy that wraps only mutating
 calls will be caught out by one on a plain read.
 
-`put_document` and `delete_document` absorb transient conflicts with up to
-**5 internal server-side retries** before surfacing `ABORTED`. Every other
-write — `put_node` / `put_nodes`, `add_edge` / `add_edges`, `delete_edge`,
-`upload_file`, `delete_file` — and every read has no such cushion and can
+`put_document`, `batch_put_documents` and `delete_document` absorb transient
+conflicts with up to **5 internal server-side retries** before surfacing
+`ABORTED`. Every other
+write — `put_node` / `put_nodes`, `delete_node`, `add_edge` / `add_edges`,
+`delete_edge`, `upload_file`, `delete_file` — and every read has no such cushion and can
 return it on the very first conflict. What the caller has to do is identical
 either way; the internal retries only raise how much contention it takes to
 see one.
@@ -241,6 +247,74 @@ of these `ABORTED`s masks a write that silently failed to happen.
 Space retries out under sustained contention rather than looping tightly —
 several minutes of `ABORTED` on a call whose deadline already expired
 client-side is expected there, not a sign of an outage.
+
+### Edges around a busy node
+
+Since rocia-db 1.1.0, an `add_edge` on the `tikv` backend holds a lock on
+**both its endpoint nodes** until it commits, so that a concurrent
+`delete_node` cannot leave an edge pointing at a node that is gone. The
+conflict cuts **both ways**: of an edge write and a write to one of its
+endpoints that overlap — `put_node`, `put_nodes`, the node binding of
+`put_document`, `delete_node` — whichever commits second fails with
+`ABORTED`. So a node write can now fail where it did not on 1.0, because an
+edge to that node was being added, and an edge write because its node was
+being rewritten. The busier the node — a hub whose own properties are
+rewritten while edges are being added to it — the likelier that is, and an
+`add_edges` batch around such a node can meet it more than once. The node
+writes are retried the same way: the same call, the same `request_id`.
+
+`add_edges` stops at the first error, so replay the whole batch under
+`RociaDbClient::retry` with an explicit `request_id` on every `EdgeInput`:
+each replay skips the edges that already landed and writes the rest.
+
+Two different `ABORTED` can reach that loop, and they last very different
+times. The lock conflict clears in milliseconds, which the first, quick
+retries cover. The other is a key still reserved: an edge whose earlier
+attempt was cut off on the client side — by `request_timeout`, a dropped
+connection, a cancelled task — keeps its `request_id` reserved on the server
+until that attempt finishes, or for up to `gc.request_lease_secs` (300 s by
+default) if it never does, and every replay meanwhile is refused with
+`ABORTED` ("already in flight"). A policy that gives up within a second turns
+that into a failure the server would have resolved, so the one below starts
+fast and grows to a minute between attempts, its last attempts landing past
+the lease. `with_retry_unavailable(true)` is safe here because every edge
+carries a key of its own.
+
+```rust,no_run
+# use rociadb_sdk::{EdgeInput, RetryPolicy, RociaDbBuilder};
+# use serde_json::json;
+# use std::time::Duration;
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+// Quick at first, for the lock conflict; then up to a minute between
+// attempts, so that the last ones outlast a key an interrupted attempt still
+// holds (up to 300 s). About eight minutes in all on average, sixteen at most.
+let policy = RetryPolicy::new()
+    .with_max_attempts(25)
+    .with_base_delay(Duration::from_millis(100))
+    .with_max_delay(Duration::from_secs(60))
+    .with_retry_unavailable(true);
+
+// Every key is minted once, outside the closure: a replay carries the same
+// ones, so the server recognizes the edges that already landed.
+let edges: Vec<EdgeInput> = ["user:ada", "user:linus", "user:grace"]
+    .into_iter()
+    .map(|user| {
+        EdgeInput::new(format!("member:{user}"), "team:core", user, "member", json!({}))
+            .with_request_id(format!("import-7:member:{user}"))
+    })
+    .collect();
+
+client
+    .retry(&policy, || {
+        let edges = edges.clone();
+        async { client.add_edges("tenant-1", "org", edges).await }
+    })
+    .await?;
+# Ok(())
+# }
+```
 
 ## `RetryPolicy` and `RociaDbClient::retry`
 

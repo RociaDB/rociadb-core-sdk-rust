@@ -49,6 +49,81 @@ Like a document write, `put_node` replaces the node's properties outright
 rather than merging them. The server requires the payload to be a JSON
 **object** — never a scalar or an array.
 
+### Writing a node conditionally
+
+`NodeInput` takes the same two conditions as a document write —
+`with_if_version`, with the version `get_node_versioned` returned, and
+`with_if_absent` — with the same refusals: `is_version_mismatch()` and
+`is_already_exists()`, and nothing written. `put_node` takes none, so a
+single conditional node goes through `put_nodes` as a batch of one:
+
+```rust,no_run
+use rociadb_sdk::NodeInput;
+use serde_json::{Value, json};
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+let read = client
+    .get_node_versioned::<Value>("tenant-1", "catalog", "product:sku-1")
+    .await?;
+if let Some(version) = read.version {
+    client
+        .put_nodes(
+            "tenant-1",
+            "catalog",
+            [NodeInput::new("product:sku-1", json!({"sku": "sku-1", "stock": 4}))
+                .with_if_version(version)],
+        )
+        .await?;
+}
+# Ok(())
+# }
+```
+
+In a larger batch each item carries its own condition, and a refused one
+stops the batch like any other error. [Writing without
+overwriting](documents.md#writing-without-overwriting) has the full
+read-modify-write loop and the rules for its idempotency key; they hold for
+nodes too. A server older than rocia-db 1.1.0 reports no version and writes
+regardless of the condition.
+
+### Deleting a node
+
+```rust,no_run
+use rociadb_sdk::WriteOptions;
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = rociadb_sdk::RociaDbBuilder::new().disable_auth().build().await?;
+client
+    .delete_node("tenant-1", "catalog", "product:sku-1", WriteOptions::new())
+    .await?;
+# Ok(())
+# }
+```
+
+`delete_node` takes **every edge that touches the node** with it —
+outgoing, incoming and self-loops — in the same atomic write. The server
+refuses an edge to a missing node, so it leaves none dangling either:
+afterwards `get_node` is `NOT_FOUND`, `list_nodes` no longer names the node,
+and no neighbor read leads to it. A node written again under the same id
+starts with no edges.
+
+The cost follows the node's **degree**, not the size of the graph: three keys
+per edge, all in one transaction. For a node with a great many edges, delete
+them in batches with `delete_edge` first if one large write matters to you.
+
+Like every delete on this API it is **idempotent**: an absent node succeeds,
+so a replay after a lost response is not reported as a failure, and neither is
+a wrong `node_id`. Read the node first with `get_node` when you need to know
+whether it existed. On a deployment of several instances, another instance can
+still serve the node from its cache until the server's invalidation message
+reaches it.
+
+`delete_node` needs **rocia-db 1.1.0** or later; an older server answers
+`UNIMPLEMENTED`.
+
 ## Edges
 
 ```rust,no_run
@@ -109,10 +184,12 @@ reason: they are same-typed, and a transposed pair persists the edge in the
 reverse direction with no error whenever both endpoint nodes exist. The
 `edge_id` is raw — do not prefix it with `label`.
 
-`get_edge` is the only read that returns an edge's **properties**:
-`neighbors_out` / `neighbors_in` name the neighbor and the edge id only, so
-the JSON carried on a relation — a weight, a status, a date — has no other
-way back. The properties come back in the shape they were written in, not as
+`get_edge` reads one edge's **properties** — the JSON carried on a relation:
+a weight, a status, a date. `neighbors_out` / `neighbors_in` name the
+neighbor and the edge id only; to read the properties of every edge on a
+page of neighbors in the same call, use `neighbor_entries_out` /
+`neighbor_entries_in` with `with_include_edges(true)` (see [Neighbors with
+their payloads](#neighbors-with-their-payloads)). The properties come back in the shape they were written in, not as
 the bytes originally sent: the server normalizes JSON on write (object keys
 sorted, whitespace stripped). `edge_id` on the returned `Edge<T>` is echoed
 from the argument the read was made with; the server does not repeat it in
@@ -177,6 +254,15 @@ An item with `request_id: None` gets a fresh SDK-generated key, which is
 exactly what a replay cannot deduplicate. Set it explicitly on any batch
 that might have to be replayed.
 
+Around a busy node, one reason to replay is new in rocia-db 1.1.0: on the
+`tikv` backend an `add_edge` locks both its endpoint nodes until it commits,
+and of an edge write and an overlapping `put_node`, `put_nodes`, node
+binding of `put_document` or `delete_node` on one of those nodes, whichever
+commits second fails with `ABORTED` — the node write as much as the edge
+write. See [edges around a busy
+node](errors-and-retries.md#edges-around-a-busy-node) for an `add_edges`
+replayed under `RociaDbClient::retry`.
+
 ## Neighbors
 
 `neighbors_out` / `neighbors_in` return one page of raw
@@ -208,9 +294,76 @@ rather than silently served against the new combination. Switching any one
 of those mid-traversal means restarting from the first page, with
 `cursor = None`.
 
+### Neighbors with their payloads
+
+`neighbor_entries_out` / `neighbor_entries_in` take the `neighbors_*`
+arguments plus a `NeighborOptions`, last, and return `Page<NeighborEntry>`.
+Each entry has `node_id` and `edge_id` and, when the options ask for them,
+`node_json` — the neighbor's node, as `get_node` returns it — and
+`edge_json` — the connecting edge's properties, as `get_edge` returns them.
+The payloads stay raw JSON, since a node and its edge rarely share a type;
+`entry.node::<T>()` and `entry.edge::<T>()` decode them, to `Ok(None)` when
+there is none:
+
+```rust,no_run
+use rociadb_sdk::{NeighborOptions, RociaDbBuilder};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize)]
+struct Membership {
+    role: String,
+}
+
+# #[tokio::main]
+# async fn main() -> rociadb_sdk::Result<()> {
+# let client = RociaDbBuilder::new().disable_auth().build().await?;
+let options = NeighborOptions::new()
+    .with_include_nodes(true)
+    .with_include_edges(true);
+let page = client
+    .neighbor_entries_out("tenant-1", "org", "team:core", "member", Some(50), None, options)
+    .await?;
+for entry in &page.items {
+    let user: Option<Value> = entry.node()?;
+    let membership: Option<Membership> = entry.edge()?;
+    println!(
+        "{}: {:?} as {:?}",
+        entry.node_id,
+        user,
+        membership.map(|membership| membership.role)
+    );
+}
+# Ok(())
+# }
+```
+
+- **One call, one state.** Whatever the options, the page and its payloads
+  are one `NeighborsOut` / `NeighborsIn` call, read by the server on one
+  state of the store — one transaction on TiKV, one snapshot on RocksDB. A
+  payload is never newer or older than the page that lists it, and the read
+  goes to the store, not through the cache that serves `get_node`.
+- **A `None` payload** means one of three things the entry cannot tell
+  apart: the options did not ask for it; the server predates rocia-db 1.1.0,
+  which ignores the options and answers with ids alone; or, for `node_json`,
+  the edge is an orphan whose node is gone — left by a server older than the
+  cascade of `delete_node`. The neighbor is still listed rather than failing
+  the page.
+- **Pagination is `neighbors_*`'s own**: the same `limit` rules and the same
+  cursor scoping, which the options are not part of.
+- **The page is one message.** Payloads included, it must fit in the
+  client's `max_decoding_message_size` (tonic's 4 MiB unless the builder
+  raised it); a page of large nodes that does not is a
+  `RociaDbError::Status` with code `OUT_OF_RANGE`, and nothing of it is
+  returned. Lower `limit`, or raise the ceiling.
+
 ### Neighbors with their node payloads
 
-Two shapes, and the paged one is the one to reach for by default.
+Two typed shapes, which fetch each node with a `GetNode` call of its own and
+work against any server. Against rocia-db 1.1.0 or later,
+`neighbor_entries_*` with `with_include_nodes(true)` reads the same page in
+one call instead of one plus one per neighbor. Of the two, the paged one is
+the one to reach for by default.
 
 **`neighbor_nodes_out<T>` / `neighbor_nodes_in<T>`** take the same
 `(tenant_id, graph, node_id, label, limit, cursor)` arguments and return
@@ -267,7 +420,9 @@ also stop if a cursor repeats **any** cursor already used in the same pass,
 which catches a multi-step cycle and not just an immediate repeat.
 
 Either shape fails the whole page with `NOT_FOUND` if a neighbor's node is
-deleted between the two calls, since the page is decoded as a unit.
+deleted between the two calls, since the page is decoded as a unit — where
+`neighbor_entries_*`, reading the page and the nodes on one state, would
+list it with no `node_json`.
 
 ## Shortest path
 

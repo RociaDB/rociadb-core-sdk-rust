@@ -1,7 +1,7 @@
 # rociadb-sdk
 
 Rust client SDK for RociaDB's gRPC upstream services: documents, graph,
-files and tenants — 24 RPCs behind one typed, async client.
+files and tenants — 27 RPCs behind one typed, async client.
 
 The crate is a thin, typed wrapper around the generated gRPC clients. It
 handles connection setup, OAuth2 client-credentials authentication with
@@ -10,16 +10,19 @@ bookkeeping, and the file-upload wire contract, so callers work with plain
 Rust types (`serde_json::Value`, or any `Serialize` / `DeserializeOwned`
 type of their own) instead of hand-building protobuf messages.
 
-It speaks the gRPC contract of **rocia-db 1.1.0-rc.2**, a release
-candidate: the `.proto` in [`proto/`](proto/) is a byte-for-byte copy of the
-contract published in [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)
-for that server release, and [`proto/CONTRACT`](proto/CONTRACT) names the
-version. A server older than 1.1.0-rc.2 has no path steps: it drops
-`ShortestPathOptions::steps` without an error and answers a plain shortest
-path over every label (see
-[Paths of a given shape](docs/graph.md#paths-of-a-given-shape)). One older than
-1.1.0-rc.1 answers every call but `shortest_path`, which it does not have and
-refuses with `UNIMPLEMENTED`; one older than 1.0.0 also leaves out what 1.0.0
+It speaks the gRPC contract of **rocia-db 1.1.0**: the `.proto` in
+[`proto/`](proto/) is a byte-for-byte copy of the contract published in
+[`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for that server
+release, and [`proto/CONTRACT`](proto/CONTRACT) names the version. Everything
+1.1.0 added to the contract is additive, and a server older than 1.1.0 answers
+every call this crate made before 1.1.0 as it always did. What it does with the
+new ones is set out feature by feature in the guides; in short, it refuses an
+RPC it does not have with `UNIMPLEMENTED` and a comparison operator it does not
+know with `INVALID_ARGUMENT`, ignores every new setting on an RPC it does have
+without an error, and returns no version — the guides on
+[documents](docs/documents.md), [graph](docs/graph.md) and
+[files](docs/files.md) say which. A 1.1.0 release candidate has only
+part of the contract. A server older than 1.0.0 also leaves out what 1.0.0
 added — document ids on listings, and caller-supplied file dates.
 
 ## Guides
@@ -161,20 +164,29 @@ task.
 
 ### One method per operation
 
-There is exactly one method per server operation. Everything optional
-travels in an options or input struct passed as the last argument — never in
-a `_with_request_id` / `_with_node_binding` / `_as` sibling method. Every
+There is exactly one method per server operation **and per result shape**.
+Everything optional travels in an options or input struct passed as the last
+argument — never in a `_with_request_id` / `_with_node_binding` / `_as`
+sibling method. A sibling exists only where the result has another shape —
+`get_document` and `get_document_versioned`, `neighbors_out` and
+`neighbor_entries_out`, the `download_*` family — or where a paginated or
+streaming call has no slot left for the options, as with
+`download_file_range`. Every
 such struct is `#[non_exhaustive]`, built with a `new` constructor plus
 chainable `with_*` setters, and exposes its fields for reading:
 
 - `WriteOptions` for a write whose only tunable is its idempotency key:
-  `delete_document`, `put_node`, `delete_edge`, `delete_file`.
+  `delete_document`, `put_node`, `delete_node`, `delete_edge`, `delete_file`,
+  `batch_put_documents`.
 - `DocumentWriteOptions` for `put_document`, which can also bind a graph
-  node (`with_node_binding(NodeBinding::new(label, graph))`).
+  node (`with_node_binding(NodeBinding::new(label, graph))`) and write under
+  a condition (`with_if_version(version)`, `with_if_absent()`).
 - `FileUploadOptions` and `FileStreamUploadOptions` for the two ergonomic
   upload paths.
-- `NodeInput` and `EdgeInput` carry one node or edge to write, by name
-  rather than as a run of same-typed positional arguments.
+- `NodeInput`, `EdgeInput` and `DocumentInput` carry one node, edge or
+  batch document to write, by name rather than as a run of same-typed
+  positional arguments; a `NodeInput` or a `DocumentInput` can carry a write
+  condition too.
 - `ShortestPathOptions` for `shortest_path`: waypoints, a label, a hop limit
   and a `PathDirection` — or `PathStep`s, one label and direction per hop.
 
@@ -289,8 +301,8 @@ match client
 ```
 
 The full set is `is_unauthenticated`, `is_permission_denied`,
-`is_not_found`, `is_invalid_argument`, `is_already_exists` and
-`is_aborted`. See [errors and retries](docs/errors-and-retries.md).
+`is_not_found`, `is_invalid_argument`, `is_already_exists`,
+`is_version_mismatch` and `is_aborted`. See [errors and retries](docs/errors-and-retries.md).
 
 ### Retrying `ABORTED`
 

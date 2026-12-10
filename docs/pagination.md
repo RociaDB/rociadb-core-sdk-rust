@@ -7,7 +7,7 @@ a bare tuple.
 | Returns | Fields | Methods |
 | ------- | ------ | ------- |
 | `DocumentPage<T>` | `items`, `next_cursor`, `total_count` | `list_documents`, `search_documents`, `query_documents` |
-| `Page<T>` | `items`, `next_cursor` | `list_collections`, `list_graphs`, `list_nodes`, `neighbors_out`, `neighbors_in`, `neighbor_nodes_out`, `neighbor_nodes_in`, `list_buckets`, `list_files`, `list_tenants` |
+| `Page<T>` | `items`, `next_cursor` | `list_collections`, `list_graphs`, `list_nodes`, `neighbors_out`, `neighbors_in`, `neighbor_entries_out`, `neighbor_entries_in`, `neighbor_nodes_out`, `neighbor_nodes_in`, `list_buckets`, `list_files`, `list_tenants` |
 
 Both are `#[non_exhaustive]`: read the fields freely, but do not construct
 one with a struct literal.
@@ -84,8 +84,9 @@ make this sharpest: a cursor from `neighbors_out` is scoped to
 distinct index that never accepts it. Passing a cursor back after changing
 any of those is rejected with `INVALID_ARGUMENT` rather than silently served
 against the new combination — restart with `cursor = None` instead. The same
-holds for `neighbor_nodes_out` / `neighbor_nodes_in`, which issue and
-consume exactly those cursors. See [graph](graph.md).
+holds for `neighbor_entries_out` / `neighbor_entries_in` and
+`neighbor_nodes_out` / `neighbor_nodes_in`, which issue and consume exactly
+those cursors. See [graph](graph.md).
 
 ## `total_count`
 

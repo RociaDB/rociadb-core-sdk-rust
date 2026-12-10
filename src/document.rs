@@ -9,13 +9,14 @@
 //! on [`RociaDbClient`].
 use crate::error::JsonResultExt;
 use crate::pb::upstream::v1::{
-    DeleteDocRequest, FindByFieldRequest, GetDocRequest, ListCollectionsRequest, ListDocRequest,
-    PageResponse, PutDocRequest, PutNodeRequest, QueryDocRequest, QueryFilter, QueryOperator,
-    QuerySort, SortDirection,
+    BatchGetDocRequest, BatchGetDocResponse, BatchPutDocItem, BatchPutDocRequest, DeleteDocRequest,
+    DocRef, FindByFieldRequest, GetDocRequest, GetDocResponse, ListCollectionsRequest,
+    ListDocRequest, PageResponse, PutDocRequest, PutNodeRequest, QueryDocRequest, QueryFilter,
+    QueryOperator, QuerySort, SortDirection, batch_put_doc_item, put_doc_request,
 };
 use crate::{
-    CollectionInfo, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, WriteOptions, non_empty,
-    page_request,
+    CollectionInfo, DEFAULT_PAGE_SIZE, Page, Result, RociaDbClient, RociaDbError, Versioned,
+    WriteCondition, WriteOptions, non_empty, page_request,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -117,7 +118,8 @@ impl NodeBinding {
 }
 
 /// Per-call options for [`RociaDbClient::put_document`]: an idempotency key,
-/// and optionally a graph node to bind the document to.
+/// optionally a [`WriteCondition`], and optionally a graph node to bind the
+/// document to.
 ///
 /// See the [idempotency key
 /// defaults](WriteOptions#idempotency-key-defaults) for the key generated
@@ -132,6 +134,14 @@ pub struct DocumentWriteOptions {
     /// Graph node to upsert alongside the document. `None` writes the
     /// document only.
     pub node_binding: Option<NodeBinding>,
+    /// Condition the document write is applied under. `None` replaces
+    /// whatever is stored. With a [`node_binding`](Self::node_binding), the
+    /// condition applies to the document only: the node write stays
+    /// unconditional, and it is not sent at all when the document write is
+    /// refused. Retrying a conditional write with a binding needs a
+    /// [`request_id`](Self::request_id) of your own: see
+    /// [`RociaDbClient::put_document`].
+    pub condition: Option<WriteCondition>,
 }
 
 impl DocumentWriteOptions {
@@ -155,9 +165,64 @@ impl DocumentWriteOptions {
         self.node_binding = Some(node_binding);
         self
     }
+
+    /// Write only if the stored document still has `version`, the one
+    /// [`RociaDbClient::get_document_versioned`] returned; otherwise the call
+    /// fails with [`is_version_mismatch`](crate::RociaDbError::is_version_mismatch)
+    /// and writes nothing. See [`WriteCondition::IfVersion`].
+    ///
+    /// Replaces [`with_if_absent`](Self::with_if_absent) if both are called:
+    /// a write carries one condition at most. **A server older than rocia-db
+    /// 1.1.0 ignores the condition and writes anyway.**
+    pub fn with_if_version(mut self, version: impl Into<String>) -> Self {
+        self.condition = Some(WriteCondition::IfVersion(version.into()));
+        self
+    }
+
+    /// Write only if no document is stored under the id; otherwise the call
+    /// fails with [`is_already_exists`](crate::RociaDbError::is_already_exists)
+    /// and writes nothing. See [`WriteCondition::IfAbsent`].
+    ///
+    /// Replaces [`with_if_version`](Self::with_if_version) if both are called.
+    /// **A server older than rocia-db 1.1.0 ignores the condition and writes
+    /// anyway**, over a document already there.
+    pub fn with_if_absent(mut self) -> Self {
+        self.condition = Some(WriteCondition::IfAbsent);
+        self
+    }
 }
 
 /// Supported document query operators exposed by the SDK.
+///
+/// # Comparisons
+///
+/// [`Gt`](Self::Gt), [`Gte`](Self::Gte), [`Lt`](Self::Lt) and
+/// [`Lte`](Self::Lte) take a single bound, a JSON number or string, and
+/// **keep only values of the bound's type**: `Gt 3` matches the numbers above
+/// 3 — `5` as well as `5.0` — and never the string `"9"`, a `null`, or a
+/// document without the field. A string bound compares byte by byte, which
+/// orders ISO 8601 dates written in one format: `Gte "2026-12-06"` with
+/// `Lt "2026-12-07"` selects what was stamped on 6 December, UTC. A `null`,
+/// boolean, array or object bound is refused with `INVALID_ARGUMENT`; the SDK
+/// sends the bound as given and leaves that check to the server.
+///
+/// Several comparisons on one field narrow to a single range of the server's
+/// range index, so a pair of them costs one index read. A comparison on `id`
+/// only narrows what another filter selected: on its own it is refused with
+/// `INVALID_ARGUMENT`, like a [`Contains`](Self::Contains) term too short to
+/// index.
+///
+/// **After an upgrade from a release without the range index**, the server
+/// fills that index for the documents written before it, in the background.
+/// Until it has finished, a query whose only indexable filters are
+/// comparisons is refused with `UNAVAILABLE`, reason `range_index_building`
+/// ([`RociaDbError::reason`](crate::RociaDbError::reason)): retry later, or add
+/// an [`Eq`](Self::Eq), [`In`](Self::In) or [`Contains`](Self::Contains)
+/// filter, whose candidates the comparison then narrows. A fresh install
+/// waits for nothing.
+///
+/// The comparisons need **rocia-db 1.1.0** or later: an older server does not
+/// know them and refuses the query with `INVALID_ARGUMENT`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentQueryOperator {
@@ -172,6 +237,18 @@ pub enum DocumentQueryOperator {
     /// short term with an [`Eq`](Self::Eq) or [`In`](Self::In) filter on
     /// another field.
     Contains,
+    /// The field is greater than the single bound given, a number or a
+    /// string; see [Comparisons](Self#comparisons).
+    Gt,
+    /// The field is greater than or equal to the single bound given; see
+    /// [Comparisons](Self#comparisons).
+    Gte,
+    /// The field is less than the single bound given; see
+    /// [Comparisons](Self#comparisons).
+    Lt,
+    /// The field is less than or equal to the single bound given; see
+    /// [Comparisons](Self#comparisons).
+    Lte,
 }
 
 impl DocumentQueryOperator {
@@ -180,6 +257,10 @@ impl DocumentQueryOperator {
             Self::Eq => QueryOperator::Eq as i32,
             Self::In => QueryOperator::In as i32,
             Self::Contains => QueryOperator::Contains as i32,
+            Self::Gt => QueryOperator::Gt as i32,
+            Self::Gte => QueryOperator::Gte as i32,
+            Self::Lt => QueryOperator::Lt as i32,
+            Self::Lte => QueryOperator::Lte as i32,
         }
     }
 }
@@ -216,14 +297,17 @@ pub struct DocumentQueryFilter {
     /// How many the server expects depends on `operator`:
     /// [`Eq`](DocumentQueryOperator::Eq) and
     /// [`Contains`](DocumentQueryOperator::Contains) take one,
-    /// [`In`](DocumentQueryOperator::In) takes the set to match.
+    /// [`In`](DocumentQueryOperator::In) takes the set to match, and the four
+    /// [comparisons](DocumentQueryOperator#comparisons) take one bound, a
+    /// number or a string.
     pub values: Vec<Value>,
 }
 
 impl DocumentQueryFilter {
     /// Build a filter on `field`, comparing it against `values` with
     /// `operator`. How many values an operator expects is the server's
-    /// contract, not the SDK's: `Eq` takes one, `In` takes the set to match.
+    /// contract, not the SDK's: `Eq` takes one, `In` takes the set to match, a
+    /// comparison takes one bound.
     pub fn new(
         field: impl Into<String>,
         operator: DocumentQueryOperator,
@@ -259,6 +343,209 @@ impl DocumentQuerySort {
     }
 }
 
+/// Names one document of a tenant: its collection and its id. Taken by
+/// [`RociaDbClient::batch_get_documents`], and returned in
+/// [`DocumentBatch::missing`] for each document that read did not find.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DocumentRef {
+    /// Collection the document lives in.
+    pub collection: String,
+    /// Id of the document within `collection`.
+    pub id: String,
+}
+
+impl DocumentRef {
+    /// Name the document `id` of `collection`.
+    pub fn new(collection: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            collection: collection.into(),
+            id: id.into(),
+        }
+    }
+}
+
+/// One document to write with [`RociaDbClient::batch_put_documents`]: where it
+/// goes, its complete body, and optionally the condition it is written under.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentInput {
+    /// Collection to write the document in. A batch may span several.
+    pub collection: String,
+    /// Id of the document within `collection`.
+    pub id: String,
+    /// The document's complete body, which replaces whatever is stored, as
+    /// with [`RociaDbClient::put_document`]. The server requires a JSON
+    /// object.
+    pub value: Value,
+    /// Condition this document is written under, judged document by
+    /// document; one refusal refuses the whole batch. `None` replaces
+    /// whatever is stored.
+    pub condition: Option<WriteCondition>,
+}
+
+impl DocumentInput {
+    /// Write `value` as the document `id` of `collection`, unconditionally.
+    pub fn new(collection: impl Into<String>, id: impl Into<String>, value: Value) -> Self {
+        Self {
+            collection: collection.into(),
+            id: id.into(),
+            value,
+            condition: None,
+        }
+    }
+
+    /// Write this document only if the stored one still has `version` — the
+    /// one [`RociaDbClient::get_document_versioned`] or
+    /// [`RociaDbClient::batch_get_documents`] returned. Otherwise the whole
+    /// batch is refused with
+    /// [`is_version_mismatch`](crate::RociaDbError::is_version_mismatch). See
+    /// [`WriteCondition::IfVersion`]; replaces
+    /// [`with_if_absent`](Self::with_if_absent) if both are called.
+    pub fn with_if_version(mut self, version: impl Into<String>) -> Self {
+        self.condition = Some(WriteCondition::IfVersion(version.into()));
+        self
+    }
+
+    /// Write this document only if none is stored under its id. Otherwise the
+    /// whole batch is refused with
+    /// [`is_already_exists`](crate::RociaDbError::is_already_exists). See
+    /// [`WriteCondition::IfAbsent`]; replaces
+    /// [`with_if_version`](Self::with_if_version) if both are called.
+    pub fn with_if_absent(mut self) -> Self {
+        self.condition = Some(WriteCondition::IfAbsent);
+        self
+    }
+}
+
+/// One document [`RociaDbClient::batch_get_documents`] found.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchDocument<T> {
+    /// Collection the document lives in, as asked for.
+    pub collection: String,
+    /// Id of the document within `collection`, as asked for.
+    pub id: String,
+    /// The document, decoded into `T`.
+    pub value: T,
+    /// The document's version, as [`RociaDbClient::get_document_versioned`]
+    /// would report it: what [`DocumentInput::with_if_version`] and
+    /// [`DocumentWriteOptions::with_if_version`] take.
+    pub version: Option<String>,
+}
+
+/// What [`RociaDbClient::batch_get_documents`] returns: every document asked
+/// for is in exactly one of the two lists, each in the order of the request.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentBatch<T> {
+    /// The documents found, in the order they were asked for.
+    pub documents: Vec<BatchDocument<T>>,
+    /// The documents not found, in the order they were asked for. An absent
+    /// document is not an error.
+    pub missing: Vec<DocumentRef>,
+}
+
+/// Build the `BatchGetDoc` request, refusing an empty batch before any call:
+/// the server would refuse it too, after a round trip.
+fn build_batch_get_doc_request(
+    tenant_id: &str,
+    documents: &[DocumentRef],
+) -> Result<BatchGetDocRequest> {
+    if documents.is_empty() {
+        return Err(RociaDbError::validation(
+            "a batch read needs at least one document",
+        ));
+    }
+    Ok(BatchGetDocRequest {
+        tenant_id: tenant_id.to_string(),
+        docs: documents
+            .iter()
+            .map(|document| DocRef {
+                collection: document.collection.clone(),
+                id: document.id.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// Build the `BatchPutDoc` request: every item in the caller's order, each
+/// value encoded and each condition converted, before anything is sent. An
+/// empty batch, or an empty `if_version` (named `documents[i]`), is a
+/// validation error. `request_id` defaults to `batch_put_documents:<uuid>`.
+fn build_batch_put_doc_request(
+    tenant_id: &str,
+    documents: Vec<DocumentInput>,
+    request_id: Option<String>,
+) -> Result<BatchPutDocRequest> {
+    if documents.is_empty() {
+        return Err(RociaDbError::validation(
+            "a batch write needs at least one document",
+        ));
+    }
+    let docs = documents
+        .into_iter()
+        .enumerate()
+        .map(|(index, document)| {
+            let condition = document
+                .condition
+                .map(|condition| {
+                    condition.into_wire(
+                        &format!("documents[{index}].if_version"),
+                        batch_put_doc_item::Condition::IfVersion,
+                        batch_put_doc_item::Condition::IfAbsent,
+                    )
+                })
+                .transpose()?;
+            let json = serde_json::to_vec(&document.value).encode_context("document json")?;
+            Ok(BatchPutDocItem {
+                collection: document.collection,
+                id: document.id,
+                json,
+                condition,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(BatchPutDocRequest {
+        tenant_id: tenant_id.to_string(),
+        docs,
+        request_id: request_id.unwrap_or_else(|| format!("batch_put_documents:{}", Uuid::new_v4())),
+    })
+}
+
+/// Decode a `BatchGetDoc` response into `T`, failing on the first document
+/// that does not decode and naming its position among the documents found.
+fn decode_document_batch<T: DeserializeOwned>(
+    response: BatchGetDocResponse,
+) -> std::result::Result<DocumentBatch<T>, serde_json::Error> {
+    let documents = response
+        .documents
+        .into_iter()
+        .enumerate()
+        .map(|(index, document)| {
+            let value = serde_json::from_slice::<T>(&document.json).map_err(|error| {
+                <serde_json::Error as serde::de::Error>::custom(format!(
+                    "documents[{index}]: {error}"
+                ))
+            })?;
+            Ok(BatchDocument {
+                collection: document.collection,
+                id: document.id,
+                value,
+                version: non_empty(document.version),
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, serde_json::Error>>()?;
+    Ok(DocumentBatch {
+        documents,
+        missing: response
+            .missing
+            .into_iter()
+            .map(|missing| DocumentRef::new(missing.collection, missing.id))
+            .collect(),
+    })
+}
+
 /// Default idempotency key for the `PutDoc` write issued by
 /// [`RociaDbClient::put_document`] when
 /// [`DocumentWriteOptions::request_id`] is unset. Pulled out as a pure,
@@ -290,7 +577,17 @@ fn build_put_doc_request<T: Serialize + ?Sized>(
     document_id: &str,
     value: &T,
     request_id: String,
+    condition: Option<WriteCondition>,
 ) -> Result<PutDocRequest> {
+    let condition = condition
+        .map(|condition| {
+            condition.into_wire(
+                "if_version",
+                put_doc_request::Condition::IfVersion,
+                put_doc_request::Condition::IfAbsent,
+            )
+        })
+        .transpose()?;
     let json = serde_json::to_vec(value).encode_context("document json")?;
     Ok(PutDocRequest {
         tenant_id: tenant_id.to_string(),
@@ -298,6 +595,7 @@ fn build_put_doc_request<T: Serialize + ?Sized>(
         id: document_id.to_string(),
         json,
         request_id,
+        condition,
     })
 }
 
@@ -349,6 +647,7 @@ fn build_node_binding_request(
         node_id: format!("{}:{}", binding.label, document_id),
         json,
         request_id,
+        condition: None,
     })
 }
 
@@ -415,7 +714,10 @@ impl RociaDbClient {
     /// operation to fall back on: if you only meant to update part of a
     /// document, read the existing one first with
     /// [`RociaDbClient::get_document`], apply your change to the decoded
-    /// value, and write the complete result back here.
+    /// value, and write the complete result back here — with
+    /// [`DocumentWriteOptions::with_if_version`], so that a change someone
+    /// else made in between is refused rather than erased (see *Writing without
+    /// overwriting* in `docs/documents.md`).
     ///
     /// With [`DocumentWriteOptions::with_node_binding`], this also upserts
     /// the graph node `"{label}:{document_id}"` in the binding's graph,
@@ -423,10 +725,20 @@ impl RociaDbClient {
     /// second write **is not atomic** with the first: the document is
     /// written first and the node second, so if the node write fails the
     /// document is left in place without its binding. Callers that need
-    /// both or neither must handle that themselves — by retrying (the two
-    /// writes share one idempotency key, so a replay of the whole call is
-    /// safe), or by treating a document without its expected node as
-    /// needing repair.
+    /// both or neither must handle that themselves — by retrying the whole
+    /// call, or by treating a document without its expected node as needing
+    /// repair. The two writes share one idempotency key, so a retry under
+    /// the **same** key absorbs the document write that landed and writes
+    /// the node. That takes a `request_id` you set yourself: a generated key
+    /// is new on every call, so with a
+    /// [`condition`](DocumentWriteOptions::condition) the retried document
+    /// write is judged afresh against a version it has itself replaced, and
+    /// refused — the node still unwritten. Without a condition, a retry under
+    /// a new key rewrites the same document and then the node, which is
+    /// harmless. Even under the same key, the server can let the key of a
+    /// write that landed go (see [`WriteCondition`]): a conditional retry
+    /// refused with `version_mismatch` after a failed node write is
+    /// ambiguous, so read the document back to tell whether yours landed.
     ///
     /// See the [idempotency key
     /// defaults](WriteOptions#idempotency-key-defaults) for the key used
@@ -448,7 +760,8 @@ impl RociaDbClient {
         // before the document request consumes it. Reusing the one key
         // across both writes is deliberate: the server's dedup scope
         // includes the operation, so the `PutDoc` and `PutNode` markers
-        // cannot collide, and replaying the whole call stays idempotent.
+        // cannot collide, and replaying the whole call under the same
+        // caller-supplied key stays idempotent.
         let node_request = options
             .node_binding
             .as_ref()
@@ -462,13 +775,21 @@ impl RociaDbClient {
                 )
             })
             .transpose()?;
-        let request = build_put_doc_request(tenant_id, collection, document_id, value, request_id)?;
+        let request = build_put_doc_request(
+            tenant_id,
+            collection,
+            document_id,
+            value,
+            request_id,
+            options.condition,
+        )?;
 
         debug!(
             tenant_id = tenant_id,
             collection = collection,
             document_id = document_id,
             has_node_binding = node_request.is_some(),
+            conditional = request.condition.is_some(),
             "upserting document"
         );
         self.unary("failed to upsert document", request, |request| {
@@ -522,18 +843,179 @@ impl RociaDbClient {
             document_id = document_id,
             "loading document"
         );
+        let response = self.get_doc(tenant_id, collection, document_id).await?;
+        serde_json::from_slice::<T>(&response.json).decode_context("document")
+    }
+
+    /// Fetch a single document like [`get_document`](Self::get_document), and
+    /// the version the server reports for it.
+    ///
+    /// The version is what [`DocumentWriteOptions::with_if_version`] takes:
+    /// read, change the value, and write it back only if nobody wrote the
+    /// document in between. It fingerprints the stored content, so two
+    /// documents with the same content have the same version; compare it for
+    /// equality only. It is `None` from a server older than rocia-db 1.1.0,
+    /// which does not report one — and ignores write conditions. Same call,
+    /// same errors as [`get_document`](Self::get_document): an unknown
+    /// `document_id` is `NOT_FOUND`.
+    ///
+    /// The listings report no version: read the document to rewrite through
+    /// this method.
+    pub async fn get_document_versioned<T>(
+        &self,
+        tenant_id: &str,
+        collection: &str,
+        document_id: &str,
+    ) -> Result<Versioned<T>>
+    where
+        T: DeserializeOwned,
+    {
+        debug!(
+            tenant_id = tenant_id,
+            collection = collection,
+            document_id = document_id,
+            "loading document with its version"
+        );
+        let response = self.get_doc(tenant_id, collection, document_id).await?;
+        let value = serde_json::from_slice::<T>(&response.json).decode_context("document")?;
+        Ok(Versioned {
+            value,
+            version: non_empty(response.version),
+        })
+    }
+
+    /// The one `GetDoc` call behind [`get_document`](Self::get_document) and
+    /// [`get_document_versioned`](Self::get_document_versioned).
+    async fn get_doc(
+        &self,
+        tenant_id: &str,
+        collection: &str,
+        document_id: &str,
+    ) -> Result<GetDocResponse> {
         let request = GetDocRequest {
             tenant_id: tenant_id.to_string(),
             collection: collection.to_string(),
             id: document_id.to_string(),
         };
+        self.unary("failed to load document", request, |request| {
+            let mut upstream = self.upstream_document.clone();
+            async move { upstream.get_doc(request).await }
+        })
+        .await
+    }
+
+    /// Read several documents of one tenant in one call, from one or several
+    /// collections (`BatchGetDoc`).
+    ///
+    /// Every document asked for comes back in exactly one of
+    /// [`DocumentBatch::documents`] and [`DocumentBatch::missing`], each in the
+    /// order of `documents`. **An absent document is not an error**: the call
+    /// succeeds however many are missing. Each found document carries the
+    /// version [`get_document_versioned`](Self::get_document_versioned) would
+    /// report, ready for a [`DocumentInput::with_if_version`].
+    ///
+    /// All of them are read **on one state of the storage**: no write is seen
+    /// half done, and the documents a [`batch_put_documents`](Self::batch_put_documents)
+    /// wrote together come back together or not at all. For that reason the
+    /// server's document cache is neither read nor filled: every batch goes to
+    /// storage.
+    ///
+    /// An empty `documents` is a [`RociaDbError::Validation`], raised before
+    /// any call. The server refuses with `INVALID_ARGUMENT` a batch over its
+    /// `limits.max_batch_docs` (100 by default), an invalid collection or id —
+    /// the message names `docs[i].collection` or `docs[i].id` — and a document
+    /// named twice, whose second occurrence the message names as `docs[i]`. A
+    /// document that does not decode into `T` fails the whole call with
+    /// [`RociaDbError::Decode`], naming its position among the documents found.
+    ///
+    /// **The response holds every document found**, so it can reach a hundred
+    /// times the size of one document: past 4 MiB, raise
+    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size).
+    /// On the server's TiKV backend, a batch whose documents add up to more
+    /// than 4 MiB can fail with `INTERNAL`.
+    ///
+    /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and
+    /// answers `UNIMPLEMENTED`.
+    pub async fn batch_get_documents<T: DeserializeOwned>(
+        &self,
+        tenant_id: &str,
+        documents: &[DocumentRef],
+    ) -> Result<DocumentBatch<T>> {
+        let request = build_batch_get_doc_request(tenant_id, documents)?;
+        debug!(
+            tenant_id = tenant_id,
+            document_count = documents.len(),
+            "loading documents batch"
+        );
         let response = self
-            .unary("failed to load document", request, |request| {
+            .unary("failed to load documents batch", request, |request| {
                 let mut upstream = self.upstream_document.clone();
-                async move { upstream.get_doc(request).await }
+                async move { upstream.batch_get_doc(request).await }
             })
             .await?;
-        serde_json::from_slice::<T>(&response.json).decode_context("document")
+        decode_document_batch(response).decode_context("batch documents")
+    }
+
+    /// Write several documents of one tenant **all or nothing**, in one call
+    /// (`BatchPutDoc`).
+    ///
+    /// Each document follows the rules of a
+    /// [`put_document`](Self::put_document) — a complete replacement, indexes
+    /// recomputed, an optional [`WriteCondition`] — but the batch is written in
+    /// one transaction: either every document is written, or none is. **One
+    /// refusal refuses the whole batch** — a condition that fails, an invalid
+    /// JSON body, the storage quota — and the server's message names the
+    /// document by its rank, as in `docs[3]: if_version does not match the
+    /// stored version: …`, with the code and reason that document's
+    /// `put_document` alone would have had (`FAILED_PRECONDITION` /
+    /// `version_mismatch`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`…). Fix that
+    /// document, or drop it, and send the batch again. A reader never sees the
+    /// batch half written through [`batch_get_documents`](Self::batch_get_documents);
+    /// two separate [`get_document`](Self::get_document) calls are two reads,
+    /// and can fall on either side of it.
+    ///
+    /// Unlike [`put_nodes`](crate::RociaDbClient::put_nodes) and
+    /// [`add_edges`](crate::RociaDbClient::add_edges), which send one call per
+    /// item, this is one RPC, so it is atomic, and it binds no graph node.
+    ///
+    /// **The one `request_id` covers the batch**, and its target is the ordered
+    /// list of documents: the same list sent again under the same key is
+    /// absorbed as a replay, while the same key over another list writes. A
+    /// refused batch does not use up its key. See the [idempotency key
+    /// defaults](WriteOptions#idempotency-key-defaults) for the key used when
+    /// [`WriteOptions::request_id`] is unset.
+    ///
+    /// An empty `documents`, or an empty `if_version` on any of them, is a
+    /// [`RociaDbError::Validation`] raised before any call; the latter names
+    /// the document as `documents[i]`. The server's limits are its own, all
+    /// refused with `INVALID_ARGUMENT` before anything is written: at most
+    /// `limits.max_batch_docs` documents (100 by default), each body at most
+    /// `limits.max_doc_bytes`, all of them together at most
+    /// `limits.max_batch_bytes` (8 MiB by default), and no document named
+    /// twice. The storage quota is judged on the batch as a whole. On the TiKV
+    /// backend, a batch over 4 MiB can fail with `INTERNAL`.
+    ///
+    /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and
+    /// answers `UNIMPLEMENTED`; write the documents one
+    /// [`put_document`](Self::put_document) at a time there.
+    pub async fn batch_put_documents(
+        &self,
+        tenant_id: &str,
+        documents: Vec<DocumentInput>,
+        options: WriteOptions,
+    ) -> Result<()> {
+        let request = build_batch_put_doc_request(tenant_id, documents, options.request_id)?;
+        debug!(
+            tenant_id = tenant_id,
+            document_count = request.docs.len(),
+            "writing documents batch"
+        );
+        self.unary("failed to write documents batch", request, |request| {
+            let mut upstream = self.upstream_document.clone();
+            async move { upstream.batch_put_doc(request).await }
+        })
+        .await?;
+        Ok(())
     }
 
     /// Delete one document.
@@ -791,15 +1273,187 @@ fn build_query_filters(filters: &[DocumentQueryFilter]) -> Result<Vec<QueryFilte
 
 #[cfg(test)]
 mod tests {
+    use super::{DocumentInput, build_batch_get_doc_request, build_batch_put_doc_request};
     use super::{
         DocumentPage, DocumentQueryFilter, DocumentQueryOperator, DocumentQuerySort,
         DocumentQuerySortDirection, DocumentWriteOptions, NodeBinding, build_delete_doc_request,
         build_node_binding_request, build_put_doc_request, build_query_filters,
         decode_document_page, default_delete_document_request_id, default_document_request_id,
     };
-    use crate::RociaDbError;
-    use crate::pb::upstream::v1::{PageResponse, QueryOperator, SortDirection};
+    use crate::pb::upstream::v1::{
+        PageResponse, QueryOperator, SortDirection, batch_put_doc_item, put_doc_request,
+    };
+    use crate::{RociaDbError, WriteCondition};
     use serde_json::json;
+
+    fn put_doc_with(
+        condition: Option<WriteCondition>,
+    ) -> crate::Result<crate::pb::upstream::v1::PutDocRequest> {
+        build_put_doc_request(
+            "tenant-1",
+            "products",
+            "sku-1",
+            &json!({"name": "widget"}),
+            "req-1".to_string(),
+            condition,
+        )
+    }
+
+    #[test]
+    fn if_version_and_if_absent_map_to_the_condition_oneof() {
+        assert_eq!(put_doc_with(None).expect("valid").condition, None);
+        assert_eq!(
+            put_doc_with(Some(WriteCondition::IfVersion("v1".to_string())))
+                .expect("valid")
+                .condition,
+            Some(put_doc_request::Condition::IfVersion("v1".to_string()))
+        );
+        assert_eq!(
+            put_doc_with(Some(WriteCondition::IfAbsent))
+                .expect("valid")
+                .condition,
+            Some(put_doc_request::Condition::IfAbsent(true))
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_is_a_validation_error() {
+        let error = build_batch_get_doc_request("tenant-1", &[])
+            .expect_err("an empty read batch is refused before any call");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        let error = build_batch_put_doc_request("tenant-1", Vec::new(), None)
+            .expect_err("an empty write batch is refused before any call");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_if_version_in_a_batch_names_its_index() {
+        let error = build_batch_put_doc_request(
+            "tenant-1",
+            vec![
+                DocumentInput::new("a", "1", json!({})).with_if_version("v1"),
+                DocumentInput::new("a", "2", json!({})).with_if_version(""),
+            ],
+            None,
+        )
+        .expect_err("an empty version is refused before any call");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("documents[1]"),
+            "the error must name the item, got: {error}"
+        );
+    }
+
+    #[test]
+    fn batch_put_default_request_id_has_the_batch_put_documents_prefix() {
+        let request = build_batch_put_doc_request(
+            "tenant-1",
+            vec![DocumentInput::new("a", "1", json!({}))],
+            None,
+        )
+        .expect("valid");
+        let uuid = request
+            .request_id
+            .strip_prefix("batch_put_documents:")
+            .unwrap_or_else(|| panic!("got {:?}", request.request_id));
+        assert!(
+            uuid::Uuid::parse_str(uuid).is_ok(),
+            "got {:?}",
+            request.request_id
+        );
+        let given = build_batch_put_doc_request(
+            "tenant-1",
+            vec![DocumentInput::new("a", "1", json!({}))],
+            Some("import-42".to_string()),
+        )
+        .expect("valid");
+        assert_eq!(given.request_id, "import-42");
+    }
+
+    #[test]
+    fn batch_put_maps_every_item_in_order() {
+        let request = build_batch_put_doc_request(
+            "tenant-1",
+            vec![
+                DocumentInput::new("users", "u1", json!({"n": 1})).with_if_absent(),
+                DocumentInput::new("orders", "o1", json!({"n": 2})).with_if_version("v1"),
+                DocumentInput::new("users", "u2", json!({"n": 3})),
+            ],
+            None,
+        )
+        .expect("valid");
+        assert_eq!(request.tenant_id, "tenant-1");
+        let items: Vec<(&str, &str, Option<batch_put_doc_item::Condition>)> = request
+            .docs
+            .iter()
+            .map(|item| {
+                (
+                    item.collection.as_str(),
+                    item.id.as_str(),
+                    item.condition.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (
+                    "users",
+                    "u1",
+                    Some(batch_put_doc_item::Condition::IfAbsent(true))
+                ),
+                (
+                    "orders",
+                    "o1",
+                    Some(batch_put_doc_item::Condition::IfVersion("v1".to_string()))
+                ),
+                ("users", "u2", None),
+            ]
+        );
+        assert_eq!(
+            request.docs[1].json,
+            serde_json::to_vec(&json!({"n": 2})).expect("encode")
+        );
+    }
+
+    #[test]
+    fn the_last_condition_setter_wins() {
+        assert_eq!(
+            DocumentWriteOptions::new()
+                .with_if_absent()
+                .with_if_version("v1")
+                .condition,
+            Some(WriteCondition::IfVersion("v1".to_string()))
+        );
+        assert_eq!(
+            DocumentWriteOptions::new()
+                .with_if_version("v1")
+                .with_if_absent()
+                .condition,
+            Some(WriteCondition::IfAbsent)
+        );
+        assert_eq!(DocumentWriteOptions::new().condition, None);
+    }
+
+    #[test]
+    fn an_empty_if_version_is_a_validation_error() {
+        let error = put_doc_with(Some(WriteCondition::IfVersion(String::new())))
+            .expect_err("an empty version can only come from a server that sends none");
+        assert!(
+            matches!(error, RociaDbError::Validation(_)),
+            "got: {error:?}"
+        );
+        assert!(error.to_string().contains("if_version"), "got: {error}");
+    }
 
     #[test]
     fn document_write_options_default_to_no_request_id_and_no_binding() {
@@ -859,6 +1513,7 @@ mod tests {
             "sku-1",
             &json!({"name": "widget"}),
             "req-1".to_string(),
+            None,
         )
         .expect("a valid value must encode");
 
@@ -900,6 +1555,7 @@ mod tests {
             "sku-1",
             &AlwaysFailsToSerialize,
             "req-1".to_string(),
+            None,
         )
         .expect_err("an always-failing Serialize impl must fail to encode");
         assert!(
@@ -967,6 +1623,17 @@ mod tests {
             DocumentQueryOperator::Contains.as_proto(),
             QueryOperator::Contains as i32
         );
+    }
+
+    #[test]
+    fn comparison_operators_map_to_the_proto_values() {
+        // The wire values the 1.1.0 contract fixes, written out rather than
+        // read back from the generated enum: a renumbered proto would
+        // otherwise pass unnoticed.
+        assert_eq!(DocumentQueryOperator::Gt.as_proto(), 4);
+        assert_eq!(DocumentQueryOperator::Gte.as_proto(), 5);
+        assert_eq!(DocumentQueryOperator::Lt.as_proto(), 6);
+        assert_eq!(DocumentQueryOperator::Lte.as_proto(), 7);
     }
 
     #[test]

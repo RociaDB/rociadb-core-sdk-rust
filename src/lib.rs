@@ -44,20 +44,32 @@
 //!
 //! # One method per operation
 //!
-//! There is exactly one method per server operation. Everything optional
-//! travels in an options or input struct passed as the last argument —
-//! never in a `_with_request_id` / `_with_node_binding` / `_as` sibling
-//! method:
+//! There is exactly one method per server operation **and per result
+//! shape**. Everything optional travels in an options or input struct passed
+//! as the last argument — never in a `_with_request_id` /
+//! `_with_node_binding` / `_as` sibling method. A sibling exists only where
+//! the result has another shape —
+//! [`get_document`](RociaDbClient::get_document) and
+//! [`get_document_versioned`](RociaDbClient::get_document_versioned),
+//! [`neighbors_out`](RociaDbClient::neighbors_out) and
+//! [`neighbor_entries_out`](RociaDbClient::neighbor_entries_out) — or where
+//! a paginated or streaming call has no slot left for the options, as with
+//! [`download_file_range`](RociaDbClient::download_file_range):
 //!
 //! - [`WriteOptions`] for a write whose only tunable is its idempotency
 //!   key, [`DocumentWriteOptions`] for a document write (which can also
-//!   bind a graph node), and [`FileUploadOptions`] /
+//!   bind a graph node and carry a [`WriteCondition`]), and
+//!   [`FileUploadOptions`] /
 //!   [`FileStreamUploadOptions`] for the two ergonomic upload paths. Each
 //!   is built with `new()` plus chainable `with_*` setters, and
 //!   [`WriteOptions`] documents — in one place — the idempotency key every
 //!   write generates when you do not supply one.
-//! - [`NodeInput`] and [`EdgeInput`] carry one node or edge to write, by
-//!   name rather than as a run of same-typed positional arguments.
+//! - [`NodeInput`], [`EdgeInput`] and [`DocumentInput`] carry one node, edge
+//!   or batch document to write, by name rather than as a run of same-typed
+//!   positional arguments.
+//! - [`NeighborOptions`] says which payloads a neighbor page carries, and
+//!   [`DownloadRange`] which bytes of a file a download serves, at which
+//!   version.
 //! - [`ShortestPathOptions`] carries the optional parts of a
 //!   [`shortest_path`](RociaDbClient::shortest_path) search: waypoints, a
 //!   label, a hop limit and a [`PathDirection`] — or a sequence of
@@ -204,14 +216,15 @@
 //! the `.proto` files by prost and tonic, and is not covered by that
 //! promise. A routine prost or tonic upgrade can reshape those generated
 //! types without
-//! this SDK's own API changing. Four of them — [`CollectionInfo`],
-//! [`Neighbor`], [`UploadRequest`] and [`DownloadResponse`] — appear in public
-//! signatures and are re-exported at the crate root for that reason; depend on
-//! the re-exports: the `pb` module itself is private. Everything else the API
+//! this SDK's own API changing. Three of them — [`CollectionInfo`],
+//! [`UploadRequest`] and [`DownloadResponse`] — appear in public signatures and
+//! are re-exported at the crate root for that reason; depend on the
+//! re-exports: the `pb` module itself is private. Everything else the API
 //! hands back is a type this crate owns, including the [`FileMetadata`] that
 //! [`stat_file`](RociaDbClient::stat_file) returns — which is what lets its
 //! timestamps be [`FileTimestamp`]s rather than the bare strings the wire
-//! carries.
+//! carries — and [`Neighbor`], which was generated too up to 2.0.0 and is now
+//! held at the two fields it had then (its documentation says why).
 //!
 //! The same caveat covers the types re-exported straight from another crate so
 //! that configuring this one needs no extra direct dependency: [`Code`],
@@ -295,21 +308,24 @@ mod tenant;
 /// SDK's own API changing.
 pub use bytes::Bytes;
 pub use document::{
-    DocumentPage, DocumentQueryFilter, DocumentQueryOperator, DocumentQuerySort,
-    DocumentQuerySortDirection, DocumentWriteOptions, NodeBinding,
+    BatchDocument, DocumentBatch, DocumentInput, DocumentPage, DocumentQueryFilter,
+    DocumentQueryOperator, DocumentQuerySort, DocumentQuerySortDirection, DocumentRef,
+    DocumentWriteOptions, NodeBinding,
 };
 pub use error::{Result, RociaDbError};
-pub use file::{FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions};
+pub use file::{
+    DownloadRange, FileMetadata, FileStreamUploadOptions, FileTimestamp, FileUploadOptions,
+};
 pub use graph::{
-    Edge, EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, PathStep,
-    ShortestPathOptions,
+    Edge, EdgeInput, GraphPath, Neighbor, NeighborEntry, NeighborNode, NeighborOptions, NodeInput,
+    PathDirection, PathStep, ShortestPathOptions,
 };
 /// Generated protobuf types that appear directly in a public method signature,
 /// re-exported here so callers can name them without depending on the crate's
 /// private `pb` module. The stability caveat in the crate documentation applies
 /// to them: a prost or tonic upgrade can reshape these types without the SDK's
 /// own API changing.
-pub use pb::upstream::v1::{CollectionInfo, DownloadResponse, Neighbor, UploadRequest};
+pub use pb::upstream::v1::{CollectionInfo, DownloadResponse, UploadRequest};
 pub use retry::RetryPolicy;
 /// Re-exported so callers can hold the OAuth2 client secret, and read the
 /// tokens this crate hands back, in a type that redacts itself in `Debug`
@@ -544,7 +560,9 @@ pub struct Page<T> {
 
 /// Per-call options for a write whose only tunable is its idempotency key:
 /// [`RociaDbClient::delete_document`], [`RociaDbClient::put_node`],
-/// [`RociaDbClient::delete_edge`] and [`RociaDbClient::delete_file`].
+/// [`RociaDbClient::delete_node`], [`RociaDbClient::delete_edge`],
+/// [`RociaDbClient::delete_file`] and
+/// [`RociaDbClient::batch_put_documents`].
 ///
 /// A document write takes [`DocumentWriteOptions`] (a graph node binding on
 /// top of the key) and the two ergonomic uploads take
@@ -569,7 +587,9 @@ pub struct Page<T> {
 /// | ---- | ---------------------- |
 /// | [`put_document`](RociaDbClient::put_document) | `put_document:{collection}:<uuid>` |
 /// | [`delete_document`](RociaDbClient::delete_document) | `delete_document:{collection}:<uuid>` |
+/// | [`batch_put_documents`](RociaDbClient::batch_put_documents) | `batch_put_documents:<uuid>` |
 /// | [`put_node`](RociaDbClient::put_node), [`put_nodes`](RociaDbClient::put_nodes) | `put_node:<uuid>` |
+/// | [`delete_node`](RociaDbClient::delete_node) | `delete_node:<uuid>` |
 /// | [`add_edge`](RociaDbClient::add_edge), [`add_edges`](RociaDbClient::add_edges) | `add_edge:<uuid>` |
 /// | [`delete_edge`](RociaDbClient::delete_edge) | `delete_edge:<uuid>` |
 /// | [`upload_file`](RociaDbClient::upload_file), [`upload_file_chunked`](RociaDbClient::upload_file_chunked) | `upload_file:<uuid>` |
@@ -579,7 +599,11 @@ pub struct Page<T> {
 /// [`put_document`](RociaDbClient::put_document) with a [`NodeBinding`]
 /// issues two writes and deliberately reuses the one `request_id` for both:
 /// the dedup scope includes the operation, so the `PutDoc` and `PutNode`
-/// markers cannot collide, and replaying the whole call stays idempotent.
+/// markers cannot collide, and replaying the whole call under the same
+/// caller-supplied `request_id` stays idempotent. A generated key is new on
+/// every call, so replaying it does not; see
+/// [`put_document`](RociaDbClient::put_document) for what that means for a
+/// conditional write.
 /// [`upload_file_stream`](RociaDbClient::upload_file_stream) generates
 /// nothing at all — it forwards whatever the caller put on the first
 /// message of the stream.
@@ -605,6 +629,101 @@ impl WriteOptions {
         self.request_id = Some(request_id.into());
         self
     }
+}
+
+/// The condition a document or node write is applied under, so that it does
+/// not overwrite a change it has not seen.
+///
+/// Without one, a write replaces whatever is stored: two clients that read the
+/// same document, each change one field and write it back erase each other's
+/// change, and neither is told. Set one with
+/// [`DocumentWriteOptions::with_if_version`] /
+/// [`DocumentWriteOptions::with_if_absent`], or the same two setters on
+/// [`NodeInput`]. **A refused write writes nothing**, and the server does not
+/// keep its idempotency key, so the same call made again with a version read
+/// afresh is judged anew.
+///
+/// The server compares and writes atomically: of two writers that pass the
+/// same version, one succeeds and the other gets the mismatch. A replay of a
+/// write that already landed is normally recognised by its `request_id`
+/// *before* the condition is judged, so it succeeds even though the version
+/// it carries is stale by then — which is why a retry must keep the same
+/// `request_id`.
+///
+/// Normally, not always. The server lets the key go when a write committed
+/// but recording it as done failed, and after an `UNAVAILABLE` (reason
+/// `write_timeout` or `storage_unavailable`) whose write may still have
+/// landed; a call cancelled by its deadline holds the key for up to
+/// `gc.request_lease_secs` (300 s by default), answering `ABORTED` meanwhile,
+/// and the next attempt after that runs afresh. A replay judged afresh
+/// compares its stale version and is refused with `version_mismatch`
+/// although the write landed. So the key makes a single write safe to
+/// replay, but a read-modify-write loop also needs the item itself to record
+/// what was applied to it — see *Writing without overwriting* in
+/// `docs/documents.md`.
+///
+/// **A server older than rocia-db 1.1.0 ignores the condition and writes
+/// anyway**, as if none had been set. A version read back as `None` (see
+/// [`Versioned::version`]) is the sign that you are talking to one.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WriteCondition {
+    /// Write only if the stored item still has this version — the one
+    /// [`get_document_versioned`](RociaDbClient::get_document_versioned) or
+    /// [`get_node_versioned`](RociaDbClient::get_node_versioned) returned.
+    /// Otherwise the write fails with `FAILED_PRECONDITION`, reason
+    /// `version_mismatch` ([`RociaDbError::is_version_mismatch`]), including
+    /// when the item has been deleted since. An empty version is refused with
+    /// [`RociaDbError::Validation`] before anything is sent: it is what a
+    /// server that does not report versions returns, and it would match
+    /// nothing.
+    IfVersion(String),
+    /// Write only if nothing is stored under the id: create, never replace.
+    /// Otherwise the write fails with `ALREADY_EXISTS`
+    /// ([`RociaDbError::is_already_exists`]).
+    IfAbsent,
+}
+
+impl WriteCondition {
+    /// Convert into one of the `oneof condition` enums prost generates — one
+    /// per request message, hence the two constructors — refusing an empty
+    /// [`IfVersion`](Self::IfVersion) with a validation error that names
+    /// `field`.
+    pub(crate) fn into_wire<C>(
+        self,
+        field: &str,
+        if_version: impl FnOnce(String) -> C,
+        if_absent: impl FnOnce(bool) -> C,
+    ) -> Result<C> {
+        match self {
+            Self::IfVersion(version) if version.is_empty() => {
+                Err(RociaDbError::validation(format!(
+                    "{field} must not be empty: pass the version a read returned, or set no \
+                     condition (an empty version means the server does not report versions)"
+                )))
+            }
+            Self::IfVersion(version) => Ok(if_version(version)),
+            Self::IfAbsent => Ok(if_absent(true)),
+        }
+    }
+}
+
+/// A value read together with the version the server reported for it, as
+/// returned by [`RociaDbClient::get_document_versioned`] and
+/// [`RociaDbClient::get_node_versioned`].
+///
+/// The version is what [`WriteCondition::IfVersion`] takes, to write back
+/// only if nothing has changed since this read.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Versioned<T> {
+    /// The decoded value.
+    pub value: T,
+    /// The version of the stored item: a fingerprint of its content, so two
+    /// items with the same content have the same version. Opaque — compare it
+    /// for equality only. `None` from a server older than rocia-db 1.1.0,
+    /// which does not report one (and ignores write conditions).
+    pub version: Option<String>,
 }
 
 /// Build a `PageRequest` applying the SDK default page size.
@@ -637,7 +756,8 @@ pub(crate) fn page_request(
     }))
 }
 
-/// Map the protobuf empty-string cursor to `None`.
+/// Map a protobuf empty string to `None`: a cursor that marks the last page,
+/// or a `version` that a server older than rocia-db 1.1.0 does not send.
 pub(crate) fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
@@ -996,6 +1116,12 @@ impl RociaDbBuilder {
     /// - a *page* of documents that adds up past it. A listing returns twenty
     ///   items unless you pass a `limit`, so documents averaging 210 KB are
     ///   already over the ceiling in a default-sized page;
+    /// - a [`batch_get_documents`](RociaDbClient::batch_get_documents) whose
+    ///   documents add up past it — up to a hundred of them at the server's
+    ///   default limit;
+    /// - a page of [`neighbor_entries_out`](RociaDbClient::neighbor_entries_out)
+    ///   or [`neighbor_entries_in`](RociaDbClient::neighbor_entries_in) whose
+    ///   node or edge payloads add up past it;
     /// - a server whose download chunks are larger than 4 MiB. The wire
     ///   contract makes no promise about that slicing (see
     ///   [`DownloadResponse`]), so a deployment is free to choose it.

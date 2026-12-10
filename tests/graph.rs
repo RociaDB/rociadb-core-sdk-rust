@@ -1,6 +1,6 @@
 //! Graph RPCs against the in-process server: node and edge round trips, the
 //! `(from, label, to)` uniqueness rule, the endpoint-existence rule,
-//! idempotent edge deletes, neighbor pagination in both directions, the two
+//! idempotent edge deletes, the node delete and its edge cascade, neighbor pagination in both directions, the two
 //! batch helpers, both shapes of neighbor-node read — the paged
 //! `neighbor_nodes_*` and the unbounded `get_*_neighbor_nodes` — and
 //! `shortest_path`, by steps too, through the same scenarios the server's own
@@ -9,8 +9,8 @@
 mod support;
 
 use rociadb_sdk::{
-    EdgeInput, GraphPath, NeighborNode, NodeInput, PathDirection, PathStep, RetryPolicy,
-    RociaDbClient, RociaDbError, ShortestPathOptions, WriteOptions,
+    EdgeInput, GraphPath, NeighborNode, NeighborOptions, NodeInput, PathDirection, PathStep,
+    RetryPolicy, RociaDbClient, RociaDbError, ShortestPathOptions, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -273,6 +273,129 @@ async fn delete_edge_is_idempotent() {
             .expect_err("the deleted edge must be gone")
             .is_not_found()
     );
+}
+
+#[tokio::test]
+async fn delete_node_removes_the_node_and_every_edge_touching_it() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    for node_id in ["a", "b", "c"] {
+        client
+            .put_node(TENANT, GRAPH, node_id, &json!({}), WriteOptions::new())
+            .await
+            .expect("the nodes must exist first");
+    }
+    client
+        .add_edges(
+            TENANT,
+            GRAPH,
+            [
+                EdgeInput::new("e-ab", "a", "b", "knows", json!({})),
+                EdgeInput::new("e-ca", "c", "a", "knows", json!({})),
+                EdgeInput::new("e-aa", "a", "a", "knows", json!({})),
+                EdgeInput::new("e-bc", "b", "c", "knows", json!({})),
+            ],
+        )
+        .await
+        .expect("the edge writes must succeed");
+
+    client
+        .delete_node(TENANT, GRAPH, "a", WriteOptions::new())
+        .await
+        .expect("deleting a node with edges must succeed");
+
+    let error = client
+        .get_node::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect_err("the deleted node must be gone");
+    assert!(error.is_not_found(), "got: {error}");
+    for edge_id in ["e-ab", "e-ca", "e-aa"] {
+        let error = client
+            .get_edge::<Value>(TENANT, GRAPH, edge_id)
+            .await
+            .expect_err("an edge touching the deleted node must be gone");
+        assert!(error.is_not_found(), "{edge_id}: got: {error}");
+    }
+    client
+        .get_edge::<Value>(TENANT, GRAPH, "e-bc")
+        .await
+        .expect("an edge that does not touch the deleted node must stay");
+
+    let into_a = client
+        .neighbors_out(TENANT, GRAPH, "c", "knows", None, None)
+        .await
+        .expect("the neighbor read must succeed");
+    assert!(
+        into_a.items.is_empty(),
+        "no neighbor read may lead to the deleted node: {:?}",
+        into_a.items
+    );
+    let from_a = client
+        .neighbors_in(TENANT, GRAPH, "b", "knows", None, None)
+        .await
+        .expect("the neighbor read must succeed");
+    assert!(from_a.items.is_empty(), "got: {:?}", from_a.items);
+
+    let nodes = client
+        .list_nodes(TENANT, GRAPH, None, None)
+        .await
+        .expect("the node listing must succeed");
+    assert_eq!(nodes.items, vec!["b".to_string(), "c".to_string()]);
+}
+
+#[tokio::test]
+async fn delete_node_of_an_absent_node_succeeds() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .delete_node(TENANT, GRAPH, "never", WriteOptions::new())
+        .await
+        .expect("deleting a node that never existed must succeed");
+}
+
+#[tokio::test]
+async fn delete_node_sends_the_given_request_id_or_a_delete_node_prefixed_one() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .delete_node(
+            TENANT,
+            GRAPH,
+            "a",
+            WriteOptions::new().with_request_id("delete-a-once"),
+        )
+        .await
+        .expect("the delete must succeed");
+    client
+        .delete_node(TENANT, GRAPH, "b", WriteOptions::new())
+        .await
+        .expect("the delete must succeed");
+
+    let calls = server.calls_for("DeleteNode");
+    assert_eq!(calls.len(), 2, "got: {calls:?}");
+    assert_eq!(calls[0].str_field("node_id"), "a");
+    assert_eq!(calls[0].request_id.as_deref(), Some("delete-a-once"));
+    assert_eq!(calls[1].str_field("node_id"), "b");
+    let generated = calls[1].request_id.as_deref().unwrap_or_default();
+    let uuid = generated
+        .strip_prefix("delete_node:")
+        .unwrap_or_else(|| panic!("the default key must be delete_node:<uuid>, got {generated:?}"));
+    assert!(
+        uuid::Uuid::parse_str(uuid).is_ok(),
+        "the default key must end in a UUID, got {generated:?}"
+    );
+}
+
+#[tokio::test]
+async fn delete_node_against_rocia_db_1_0_is_unimplemented() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    let error = client
+        .delete_node(TENANT, GRAPH, "a", WriteOptions::new())
+        .await
+        .expect_err("a 1.0 server has no DeleteNode");
+    assert_eq!(error.code(), Some(Code::Unimplemented), "got: {error}");
 }
 
 #[tokio::test]
@@ -1681,4 +1804,406 @@ async fn shortest_path_by_steps_on_a_server_that_ignores_them_passes_at_the_same
         .expect("a path of the right length cannot be told apart")
         .expect("the server answered a path");
     assert_eq!(found.edge_ids, vec!["e3", "e4"]);
+}
+
+#[tokio::test]
+async fn put_nodes_carries_each_item_condition() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_node(TENANT, GRAPH, "a", &json!({"v": 1}), WriteOptions::new())
+        .await
+        .expect("the node write must succeed");
+    let version = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect("the versioned read must succeed")
+        .version
+        .expect("a 1.1 server reports the version");
+
+    client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [
+                NodeInput::new("a", json!({"v": 2})).with_if_version(version.clone()),
+                NodeInput::new("b", json!({"v": 1})).with_if_absent(),
+            ],
+        )
+        .await
+        .expect("both conditions hold");
+
+    let error = client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [NodeInput::new("a", json!({"v": 3})).with_if_version(version)],
+        )
+        .await
+        .expect_err("the version is stale now");
+    assert!(error.is_version_mismatch(), "got: {error}");
+    let error = client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [NodeInput::new("b", json!({"v": 2})).with_if_absent()],
+        )
+        .await
+        .expect_err("b exists now");
+    assert!(error.is_already_exists(), "got: {error}");
+
+    let a: Value = client
+        .get_node(TENANT, GRAPH, "a")
+        .await
+        .expect("the read must succeed");
+    let b: Value = client
+        .get_node(TENANT, GRAPH, "b")
+        .await
+        .expect("the read must succeed");
+    assert_eq!((a, b), (json!({"v": 2}), json!({"v": 1})));
+}
+
+#[tokio::test]
+async fn an_empty_if_version_in_put_nodes_sends_nothing() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let error = client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            [
+                NodeInput::new("a", json!({})),
+                NodeInput::new("b", json!({})).with_if_version(""),
+            ],
+        )
+        .await
+        .expect_err("an empty version is what a server older than 1.1 returns");
+    assert!(
+        matches!(error, RociaDbError::Validation(_)),
+        "got: {error:?}"
+    );
+    assert!(
+        server.calls_for("PutNode").is_empty(),
+        "no item may be sent, the valid one included"
+    );
+}
+
+#[tokio::test]
+async fn get_node_versioned_returns_the_version() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_node(TENANT, GRAPH, "a", &json!({"v": 1}), WriteOptions::new())
+        .await
+        .expect("the node write must succeed");
+    let first = client
+        .get_node_versioned::<NodeBody>(TENANT, GRAPH, "a")
+        .await
+        .expect_err("the payload does not decode into NodeBody");
+    assert!(
+        matches!(first, RociaDbError::Decode { .. }),
+        "got: {first:?}"
+    );
+
+    let first = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect("the versioned read must succeed");
+    assert_eq!(first.value, json!({"v": 1}));
+    assert!(first.version.is_some(), "a 1.1 server reports the version");
+
+    client
+        .put_node(TENANT, GRAPH, "a", &json!({"v": 2}), WriteOptions::new())
+        .await
+        .expect("the node write must succeed");
+    let second = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "a")
+        .await
+        .expect("the versioned read must succeed");
+    assert_ne!(first.version, second.version, "new content, new version");
+
+    let error = client
+        .get_node_versioned::<Value>(TENANT, GRAPH, "missing")
+        .await
+        .expect_err("an absent node is NOT_FOUND, as with get_node");
+    assert!(error.is_not_found(), "got: {error}");
+}
+
+/// Nodes `hub`, `a`, `b` and `c`; edges `hub -member-> a / b / c`, each with
+/// a `weight`, and the node payloads `{"name": ..}`.
+async fn seed_weighted_star(client: &RociaDbClient) {
+    client
+        .put_node(
+            TENANT,
+            GRAPH,
+            "hub",
+            &json!({"name": "hub"}),
+            WriteOptions::new(),
+        )
+        .await
+        .expect("the hub write must succeed");
+    for (index, leaf) in ["a", "b", "c"].into_iter().enumerate() {
+        client
+            .put_node(
+                TENANT,
+                GRAPH,
+                leaf,
+                &json!({"name": leaf}),
+                WriteOptions::new(),
+            )
+            .await
+            .expect("the leaf write must succeed");
+        client
+            .add_edge(
+                TENANT,
+                GRAPH,
+                EdgeInput::new(
+                    format!("e-{leaf}"),
+                    "hub",
+                    leaf,
+                    "member",
+                    json!({"weight": index}),
+                ),
+            )
+            .await
+            .expect("the edge write must succeed");
+    }
+}
+
+#[tokio::test]
+async fn neighbor_entries_carry_only_the_requested_payloads() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_weighted_star(&client).await;
+
+    for (nodes, edges) in [(false, false), (true, false), (false, true), (true, true)] {
+        let options = NeighborOptions::new()
+            .with_include_nodes(nodes)
+            .with_include_edges(edges);
+        let page = client
+            .neighbor_entries_out(TENANT, GRAPH, "hub", "member", None, None, options)
+            .await
+            .expect("the neighbor read must succeed");
+        let ids: Vec<(&str, &str)> = page
+            .items
+            .iter()
+            .map(|entry| (entry.node_id.as_str(), entry.edge_id.as_str()))
+            .collect();
+        assert_eq!(ids, vec![("a", "e-a"), ("b", "e-b"), ("c", "e-c")]);
+        for (index, entry) in page.items.iter().enumerate() {
+            let node = entry.node::<Value>().expect("valid JSON");
+            let edge = entry.edge::<Value>().expect("valid JSON");
+            assert_eq!(
+                node,
+                nodes.then(|| json!({"name": entry.node_id})),
+                "nodes={nodes} edges={edges}"
+            );
+            assert_eq!(
+                edge,
+                edges.then(|| json!({"weight": index})),
+                "nodes={nodes} edges={edges}"
+            );
+        }
+        let call = server.calls_for("NeighborsOut").pop().expect("recorded");
+        assert_eq!(call.field("include_nodes"), &json!(nodes));
+        assert_eq!(call.field("include_edges"), &json!(edges));
+    }
+
+    let incoming = client
+        .neighbor_entries_in(
+            TENANT,
+            GRAPH,
+            "b",
+            "member",
+            None,
+            None,
+            NeighborOptions::new().with_include_nodes(true),
+        )
+        .await
+        .expect("the neighbor read must succeed");
+    assert_eq!(incoming.items.len(), 1);
+    assert_eq!(incoming.items[0].node_id, "hub");
+    assert_eq!(
+        incoming.items[0].node::<Value>().expect("valid JSON"),
+        Some(json!({"name": "hub"}))
+    );
+    assert_eq!(incoming.items[0].edge::<Value>().expect("valid JSON"), None);
+}
+
+#[tokio::test]
+async fn neighbor_entries_paginate_like_neighbors_out() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_weighted_star(&client).await;
+    let options = NeighborOptions::new().with_include_nodes(true);
+
+    let first = client
+        .neighbor_entries_out(
+            TENANT,
+            GRAPH,
+            "hub",
+            "member",
+            Some(2),
+            None,
+            options.clone(),
+        )
+        .await
+        .expect("the first page must succeed");
+    assert_eq!(first.items.len(), 2);
+    let cursor = first.next_cursor.as_deref().expect("a second page follows");
+    let second = client
+        .neighbor_entries_out(
+            TENANT,
+            GRAPH,
+            "hub",
+            "member",
+            Some(2),
+            Some(cursor),
+            options.clone(),
+        )
+        .await
+        .expect("the second page must succeed");
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.next_cursor, None);
+
+    let plain = client
+        .neighbors_out(TENANT, GRAPH, "hub", "member", Some(2), None)
+        .await
+        .expect("the plain read must succeed");
+    assert_eq!(
+        plain.next_cursor, first.next_cursor,
+        "the same page, the same cursor"
+    );
+
+    let error = client
+        .neighbor_entries_out(TENANT, GRAPH, "hub", "member", Some(0), None, options)
+        .await
+        .expect_err("a zero limit is refused before any call, as for neighbors_out");
+    assert!(
+        matches!(error, RociaDbError::Validation(_)),
+        "got: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn neighbor_entries_leave_out_the_node_of_an_orphan_edge() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_weighted_star(&client).await;
+    server.remove_node_leaving_its_edges(TENANT, GRAPH, "b");
+
+    let page = client
+        .neighbor_entries_out(
+            TENANT,
+            GRAPH,
+            "hub",
+            "member",
+            None,
+            None,
+            NeighborOptions::new()
+                .with_include_nodes(true)
+                .with_include_edges(true),
+        )
+        .await
+        .expect("an orphan edge does not fail the page");
+    let orphan = &page.items[1];
+    assert_eq!(orphan.node_id, "b");
+    assert_eq!(orphan.node::<Value>().expect("nothing to decode"), None);
+    assert_eq!(
+        orphan.edge::<Value>().expect("valid JSON"),
+        Some(json!({"weight": 1})),
+        "the edge itself is still there"
+    );
+}
+
+#[tokio::test]
+async fn neighbor_entries_payloads_are_none_against_rocia_db_1_0() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    seed_weighted_star(&client).await;
+
+    let page = client
+        .neighbor_entries_out(
+            TENANT,
+            GRAPH,
+            "hub",
+            "member",
+            None,
+            None,
+            NeighborOptions::new()
+                .with_include_nodes(true)
+                .with_include_edges(true),
+        )
+        .await
+        .expect("a 1.0 server answers the read, ignoring the options");
+    assert_eq!(page.items.len(), 3);
+    for entry in &page.items {
+        assert_eq!(entry.node_json, None);
+        assert_eq!(entry.edge_json, None);
+    }
+}
+
+#[tokio::test]
+async fn a_page_larger_than_the_decoding_limit_is_a_status_error() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .put_node(TENANT, GRAPH, "hub", &json!({}), WriteOptions::new())
+        .await
+        .expect("the hub write must succeed");
+    client
+        .put_node(
+            TENANT,
+            GRAPH,
+            "big",
+            &json!({"blob": "x".repeat(2048)}),
+            WriteOptions::new(),
+        )
+        .await
+        .expect("the node write must succeed");
+    client
+        .add_edge(
+            TENANT,
+            GRAPH,
+            EdgeInput::new("e", "hub", "big", "member", json!({})),
+        )
+        .await
+        .expect("the edge write must succeed");
+
+    let small = server
+        .builder()
+        .max_decoding_message_size(1024)
+        .build_with_channel(server.channel())
+        .await
+        .expect("building the client must succeed");
+    small
+        .neighbor_entries_out(
+            TENANT,
+            GRAPH,
+            "hub",
+            "member",
+            None,
+            None,
+            NeighborOptions::new(),
+        )
+        .await
+        .expect("ids alone fit in 1 KiB");
+    let error = small
+        .neighbor_entries_out(
+            TENANT,
+            GRAPH,
+            "hub",
+            "member",
+            None,
+            None,
+            NeighborOptions::new().with_include_nodes(true),
+        )
+        .await
+        .expect_err("with its node payload the page outgrows the client's ceiling");
+    assert_eq!(
+        error.code(),
+        Some(Code::OutOfRange),
+        "tonic reports an over-long message as OUT_OF_RANGE, got: {error}"
+    );
 }

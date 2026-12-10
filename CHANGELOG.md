@@ -39,6 +39,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.1.0-rc.2 or later**: an older server drops them without an error and
   answers the plain shortest path over every label. See *Paths of a given
   shape* in `docs/graph.md`.
+- **`RociaDbClient::delete_node`**, for the server's new `DeleteNode` RPC:
+  `delete_node(tenant_id, graph, node_id, WriteOptions)` deletes a node and,
+  in the same atomic write, every edge that touches it — outgoing, incoming and
+  self-loops. Its cost follows the node's degree. Deleting an absent node
+  succeeds, like `delete_edge`. The default idempotency key is
+  `delete_node:<uuid>`. A server older than rocia-db 1.1.0 does not have the RPC
+  and answers `UNIMPLEMENTED`. See *Deleting a node* in `docs/graph.md`.
+- **Range comparisons in `query_documents`:** `DocumentQueryOperator::Gt`,
+  `Gte`, `Lt` and `Lte`, for the `QUERY_OPERATOR_GT` … `_LTE` values of the
+  1.1.0 contract. Each takes one bound, a number or a string, and keeps only
+  values of that type — `Gt 3` never matches the string `"9"` — with strings
+  compared byte by byte, so two of them on an ISO 8601 date select an interval.
+  While a server upgraded from a release without the range index is still
+  filling it, a query whose only indexable filters are comparisons is
+  `UNAVAILABLE` with reason `range_index_building`. A server older than
+  rocia-db 1.1.0 refuses the comparisons with `INVALID_ARGUMENT`. The enum is
+  `#[non_exhaustive]`, so a `match` on it already has a wildcard arm. See
+  *Comparisons* in `docs/documents.md`.
+- **`FileMetadata::version`**, the `version` that `Stat` reports since the
+  1.1.0 contract: an opaque name for the file's published version, new on every
+  committed upload, identical bytes included. Compare it for equality only. A
+  server older than rocia-db 1.1.0 sends none, and the field is `None`.
+  `FileMetadata` is `#[non_exhaustive]`, so the new field breaks nothing. See
+  *Metadata, listing and deletion* in `docs/files.md`.
+- **Conditional writes: `WriteCondition`, and `with_if_version` /
+  `with_if_absent` on `DocumentWriteOptions` and `NodeInput`**, for the
+  `oneof condition` the 1.1.0 contract adds to `PutDoc` and `PutNode`.
+  `with_if_version(version)` writes only if the stored item still has that
+  version, and otherwise fails with `FAILED_PRECONDITION`, reason
+  `version_mismatch`, which the new `RociaDbError::is_version_mismatch()`
+  tests; `with_if_absent()` creates and never replaces, and otherwise fails with
+  `ALREADY_EXISTS`. A refused write writes nothing, and the server does not keep
+  its `request_id`, while a replay of a write that landed is normally absorbed
+  before its condition is judged — not when the server let that key go (a
+  write committed without its done marker, an `UNAVAILABLE` that may have
+  landed, a call cancelled past its lease), so a read-modify-write loop should
+  also record in the item what it applied, as the guide's example does. With a
+  node binding, the condition applies to the
+  document and the node is not written when the document is refused. `put_node`
+  takes no condition: a single conditional node is a one-item `put_nodes`. An
+  empty version is a `RociaDbError::Validation` before any call. **A server
+  older than rocia-db 1.1.0 ignores the condition and writes anyway.**
+  `DocumentWriteOptions` and `NodeInput` are `#[non_exhaustive]`, so the new
+  `condition` field breaks nothing. See *Writing without overwriting* in
+  `docs/documents.md`.
+- **Versioned reads: `get_document_versioned` and `get_node_versioned`**,
+  returning a `Versioned<T>` — the decoded `value` and the `version` the server
+  reports for it, the one `with_if_version` takes. The version fingerprints the
+  stored content; it is `None` from a server older than rocia-db 1.1.0. Same
+  RPC and same errors as `get_document` / `get_node`, which are unchanged.
+- **Batches of documents: `batch_get_documents` and `batch_put_documents`**,
+  for the `BatchGetDoc` and `BatchPutDoc` RPCs of the 1.1.0 contract.
+  `batch_put_documents(tenant_id, Vec<DocumentInput>, WriteOptions)` writes
+  several documents, across collections, **all or nothing**: one refusal —
+  each `DocumentInput` may carry its own `with_if_version` / `with_if_absent` —
+  refuses the batch, with the code and reason that document alone would have
+  had and a message naming it as `docs[i]`. Its one `request_id` covers the
+  ordered list of documents; the default is `batch_put_documents:<uuid>`.
+  `batch_get_documents::<T>(tenant_id, &[DocumentRef])` reads them on one state
+  of the storage and returns a `DocumentBatch<T>`: the `BatchDocument<T>`s found,
+  each with its `version`, and the `DocumentRef`s `missing`, each in request
+  order; a missing document is not an error. An empty batch, or an empty
+  `if_version` (named `documents[i]`), is a `RociaDbError::Validation` before
+  any call; the server's own limits (100 documents, 8 MiB by default) are its to
+  enforce. A server older than rocia-db 1.1.0 answers `UNIMPLEMENTED`. See
+  *Batches of documents* in `docs/documents.md`.
+- **Neighbors with their payloads: `neighbor_entries_out` and
+  `neighbor_entries_in`**, for the `include_nodes` / `include_edges` flags the
+  1.1.0 contract adds to `NeighborsOut` and `NeighborsIn`. They take the
+  `neighbors_*` arguments plus a `NeighborOptions` (`with_include_nodes`,
+  `with_include_edges`) and return a `Page<NeighborEntry>`: `node_id`,
+  `edge_id`, and the raw `node_json` / `edge_json` asked for, decoded with
+  `NeighborEntry::node::<T>()` and `NeighborEntry::edge::<T>()`. One call per
+  page, read on one state of the store and not through the `GetNode` cache,
+  instead of the 1 + N calls of `neighbor_nodes_*`, which are unchanged. A
+  `None` payload was not asked for, comes from a server older than rocia-db
+  1.1.0 (which ignores the flags), or — for a node — belongs to an orphan
+  edge. The whole page, payloads included, must fit in
+  `max_decoding_message_size`, or the call fails with `OUT_OF_RANGE`.
+  `neighbors_out` / `neighbors_in` and `Neighbor` are unchanged. See
+  *Neighbors with their payloads* in `docs/graph.md`.
+- **`download_file_range` and `DownloadRange`**, for the `offset`, `length`
+  and `if_version` the 1.1.0 contract adds to `Download`.
+  `download_file_range(tenant_id, bucket, file_id, DownloadRange)` opens a
+  stream of part of a file — `with_offset`, `with_length` — only while it is
+  at the version `with_if_version` names, a `FileMetadata::version`: that is
+  what resumes an interrupted download without appending a new upload to an
+  old one. An `offset` equal to the size is an empty stream; past it,
+  `OUT_OF_RANGE` with reason `out_of_range`; a range past the end stops at the
+  end; a stale version is `FAILED_PRECONDITION`, `version_mismatch`
+  (`is_version_mismatch()`). A zero `length` or an empty `if_version` is a
+  `RociaDbError::Validation` before any call. Opened like
+  `download_file_stream`, with no `request_timeout`. No checksum covers a
+  range. **A server older than rocia-db 1.1.0 ignores the range and serves the
+  whole file**: check that `stat_file(..).version` is `Some` first.
+  `download_file_stream` is unchanged. See *Part of a file, and resuming a
+  download* in `docs/files.md`.
 - **`RociaDbError::PathLengthMismatch`**, returned instead of a path when a
   search by steps comes back with a path of another length than the number of
   steps, which only a server that dropped them returns. It is a backstop, not
@@ -48,13 +145,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The crate speaks the rocia-db 1.1.0-rc.2 contract**, a server release
-  candidate: `proto/upstream/v1/upstream.proto` is byte for byte the published
-  `proto/v1.1.0-rc.2/rocia.proto`, which adds the `ShortestPath` RPC, the
-  `PathDirection` enum and the `PathStep` message (`ShortestPathRequest.steps`)
-  to rocia-db 1.0.0 and changes nothing else. `proto/CONTRACT` reads
-  `1.1.0-rc.2`, and `scripts/check-proto.sh` accepts a pre-release version
-  there. Every existing call behaves as before, against any server.
+- **The crate speaks the rocia-db 1.1.0 contract**:
+  `proto/upstream/v1/upstream.proto` is byte for byte the published
+  `proto/v1.1.0/rocia.proto`. Over rocia-db 1.0.0 it adds the `ShortestPath`,
+  `DeleteNode`, `BatchGetDoc` and `BatchPutDoc` RPCs, conditional writes on
+  `PutDoc` and `PutNode`, a content version on `GetDoc`, `GetNode` and `Stat`,
+  the neighbor's and the edge's JSON on a neighbor read, byte ranges on
+  `Download` and the `GT`/`GTE`/`LT`/`LTE` query operators, and changes no
+  existing field. `proto/CONTRACT` reads `1.1.0`, and `scripts/check-proto.sh`
+  also accepts a release candidate's version there. Every existing call keeps
+  its signature and sends the same request, against any server. Against a
+  1.1.0 server, two existing behaviours change on the server's side: more
+  `ABORTED` around a busy node (next entries), and a download of a corrupt
+  file — one of its stored chunks shorter than the chunk size the file was
+  recorded with — fails with `INTERNAL` where 1.0 ran on to a `NOT_FOUND`. A
+  missing chunk is still `NOT_FOUND`.
+- **Two `FileMetadata` of the same bytes can now compare unequal.** Its
+  `PartialEq` covers the new `version` field, which a 1.1.0 server changes on
+  every upload. Code that compared two `stat_file` results to detect a change of
+  content should compare `checksum` (and `size_bytes`) instead; code that meant
+  "has the file been re-uploaded" can now rely on `version`.
+- **`Neighbor` is now a type this crate owns**, instead of the generated
+  message re-exported. It is the 2.0.0 type exactly — the same two fields,
+  derives, `serde` shape and protobuf encoding — so code that builds one with a
+  struct literal or takes one apart with an exhaustive pattern still compiles.
+  It keeps those two fields for the whole 2.x line: the neighbor's and the
+  edge's JSON that the contract's `Neighbor` gained in 1.1.0 are read with
+  `neighbor_entries_out` and `neighbor_entries_in` instead. Nothing to do for a
+  caller.
+- **`ABORTED` has a new cause on a rocia-db 1.1.0 `tikv` backend, now
+  documented.** An `add_edge` locks both its endpoint nodes until it commits,
+  and of an edge write and an overlapping `put_node`, `put_nodes`, node
+  binding of `put_document` or `delete_node` on one of those nodes, whichever
+  commits second fails with `ABORTED` — the node write as much as the edge
+  write, likelier the busier the node. Retry either with the same call and the
+  same `request_id`; replay an `add_edges` around such a node under
+  `RociaDbClient::retry`, with an explicit `request_id` on every `EdgeInput`
+  and a policy long enough to outlast a key an interrupted attempt still holds
+  (300 s by default); see *Edges around a busy node* in
+  `docs/errors-and-retries.md`. `batch_put_documents`, like `put_document`,
+  gets the server's five internal retries before `ABORTED` surfaces.
+- **The one-method rule now reads "one method per operation and per result
+  shape".** The 1.1.0 additions that return another shape, or that a paginated
+  or streaming call has no slot left to take, are sibling methods —
+  `get_document_versioned`, `get_node_versioned`, `neighbor_entries_out`,
+  `neighbor_entries_in`, `download_file_range` — so every existing method keeps
+  its signature and its result type.
 - **The `.proto` now comes from
   [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)**, the public home of
   the server's gRPC contract (the server repository is private), instead of this

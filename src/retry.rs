@@ -390,6 +390,31 @@ mod tests {
         }
     }
 
+    /// The policy *Edges around a busy node* in `docs/errors-and-retries.md`
+    /// documents must, on average, keep retrying past the server's request
+    /// lease (`gc.request_lease_secs`, 300 s by default), and its comment
+    /// promises about eight minutes on average and sixteen at most. Full
+    /// jitter draws each delay uniformly below its ceiling, so the mean wait
+    /// is half the sum of the ceilings and the worst case is the whole sum.
+    #[test]
+    fn the_busy_node_policy_outlasts_the_request_lease() {
+        let policy = RetryPolicy::new()
+            .with_max_attempts(25)
+            .with_base_delay(Duration::from_millis(100))
+            .with_max_delay(Duration::from_secs(60))
+            .with_retry_unavailable(true);
+        let worst: Duration = (0..policy.attempts() - 1)
+            .map(|retry| policy.delay_ceiling(retry))
+            .sum();
+        let mean = worst / 2;
+        assert!(
+            mean > Duration::from_secs(300),
+            "a mean wait of {mean:?} gives up inside the request lease"
+        );
+        assert!(mean < Duration::from_secs(9 * 60), "mean {mean:?}");
+        assert!(worst < Duration::from_secs(16 * 60), "worst {worst:?}");
+    }
+
     #[test]
     fn delay_ceiling_never_overflows_for_an_absurd_retry_count_or_base_delay() {
         // `base_delay * 2^retry` overflows a `Duration` long before `retry`

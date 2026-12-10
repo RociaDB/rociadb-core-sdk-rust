@@ -4,7 +4,7 @@ package rocia.v1;
 
 import "google/protobuf/empty.proto";
 
-// `request_id` : identifiant d'idempotence optionnel, porté par les 7 RPC
+// `request_id` : identifiant d'idempotence optionnel, porté par chaque RPC
 // d'écriture. Un rejeu séquentiel qui reprend le même identifiant, la même
 // opération et la même cible est absorbé et répond Ok. La portée inclut la
 // cible : réutiliser un identifiant sur deux documents, deux arêtes ou deux
@@ -30,6 +30,18 @@ message PutDocRequest {
   string id = 3;
   bytes json = 4;
   string request_id = 5;
+  // Condition facultative (spec §4.4) : sans elle, l'écriture remplace ce qui
+  // est en place, comme toujours. `if_version` : seulement si la version en
+  // place est celle-ci — celle qu'a rendue la lecture —, sinon
+  // FAILED_PRECONDITION, raison `version_mismatch`, y compris si plus rien
+  // n'est en place. `if_absent` (seule valeur admise : true) : seulement si
+  // rien n'est en place, sinon ALREADY_EXISTS. Rien n'est écrit sur un refus.
+  // Un `if_version` vide ou un `if_absent` à false est refusé en
+  // INVALID_ARGUMENT.
+  oneof condition {
+    string if_version = 6;
+    bool if_absent = 7;
+  }
 }
 
 message GetDocRequest {
@@ -38,8 +50,13 @@ message GetDocRequest {
   string id = 3;
 }
 
+// `version` : la version du document rendu, à recopier dans `if_version`
+// d'un PutDoc pour n'écraser que ce qui a été lu. Opaque — une empreinte du
+// contenu stocké, la même pour deux contenus identiques —, à comparer
+// seulement pour l'égalité. Vide : serveur antérieur, qui ne la rend pas.
 message GetDocResponse {
   bytes json = 1;
+  string version = 2;
 }
 
 message DeleteDocRequest {
@@ -63,11 +80,22 @@ message ListDocRequest {
   PageRequest page = 3;
 }
 
+// Les comparaisons (`GT`, `GTE`, `LT`, `LTE`) prennent une seule valeur, un
+// nombre ou une chaîne JSON, et ne retiennent que les valeurs de son type :
+// `GT 3` rend les nombres plus grands que 3, jamais une chaîne. Elles sont
+// servies par l'index de plage (spec §4.6), jamais sur `id` seul ; tant
+// que cet index n'est pas complet, une comparaison sans autre filtre indexé
+// est refusée en UNAVAILABLE, raison `range_index_building`. Valeurs ajoutées
+// après coup : un serveur antérieur les refuse en INVALID_ARGUMENT.
 enum QueryOperator {
   QUERY_OPERATOR_UNSPECIFIED = 0;
   QUERY_OPERATOR_EQ = 1;
   QUERY_OPERATOR_IN = 2;
   QUERY_OPERATOR_CONTAINS = 3;
+  QUERY_OPERATOR_GT = 4;
+  QUERY_OPERATOR_GTE = 5;
+  QUERY_OPERATOR_LT = 6;
+  QUERY_OPERATOR_LTE = 7;
 }
 
 enum SortDirection {
@@ -253,12 +281,88 @@ message QueryDocResponse {
   repeated string ids = 4;
 }
 
+// Un document nommé par sa collection et son identifiant : ce que lit
+// BatchGetDoc, et ce que BatchGetDocResponse.missing rend.
+message DocRef {
+  string collection = 1;
+  string id = 2;
+}
+
+// Lit plusieurs documents d'un tenant en un appel, dans une ou plusieurs
+// collections. `docs` n'est pas vide, compte au plus `limits.max_batch_docs`
+// documents (100 par défaut) et ne nomme pas deux fois le même : sinon
+// INVALID_ARGUMENT. Tous sont lus sur un même état du store — une
+// transaction sur tikv, un instantané sur rocksdb, une section critique en
+// mémoire —, sans passer par le cache de GetDoc : deux documents écrits
+// ensemble par un BatchPutDoc sont rendus ensemble ou pas du tout. Jeton en
+// lecture suffisant, comme GetDoc.
+message BatchGetDocRequest {
+  string tenant_id = 1;
+  repeated DocRef docs = 2;
+}
+
+// Un document trouvé : `json` et `version` comme GetDocResponse.
+message BatchDocument {
+  string collection = 1;
+  string id = 2;
+  bytes json = 3;
+  string version = 4;
+}
+
+// `documents` : les documents trouvés ; `missing` : ceux qui ne le sont pas.
+// Les deux dans l'ordre de la requête, et chacun des documents demandés est
+// dans l'un ou dans l'autre. Un absent n'est pas une erreur.
+message BatchGetDocResponse {
+  repeated BatchDocument documents = 1;
+  repeated DocRef missing = 2;
+}
+
+// Une écriture de BatchPutDoc : les champs de PutDocRequest moins le tenant
+// et le `request_id`, que le lot porte une fois pour toutes.
+message BatchPutDocItem {
+  string collection = 1;
+  string id = 2;
+  bytes json = 3;
+  // Même condition que PutDocRequest, jugée document par document.
+  oneof condition {
+    string if_version = 4;
+    bool if_absent = 5;
+  }
+}
+
+// Écrit plusieurs documents d'un tenant, **tout ou rien** : une transaction
+// sur tikv, un WriteBatch sur rocksdb, une section critique en mémoire. Si un
+// seul document est refusé — sa condition, son JSON, le quota de stockage
+// (§10.5) jugé sur la variation du lot entier —, rien n'est écrit ; le
+// message d'un refus qui tient à un document le nomme par son rang,
+// `docs[i]`, et garde le code et la raison qu'aurait rendus PutDoc.
+//
+// `docs` n'est pas vide, compte au plus `limits.max_batch_docs` documents, ne
+// nomme pas deux fois le même, et la somme de ses `json` ne dépasse pas
+// `limits.max_batch_bytes` (8 Mio par défaut) ; chaque `json` reste sous
+// `limits.max_doc_bytes`. Sinon INVALID_ARGUMENT, avant toute écriture.
+//
+// `request_id` : un rejeu qui reprend le même identifiant **et la même liste
+// de documents** — mêmes collections, mêmes identifiants, dans le même
+// ordre — est absorbé et répond Ok, comme pour PutDoc. Le même identifiant
+// sur une autre liste exécute le lot.
+message BatchPutDocRequest {
+  string tenant_id = 1;
+  repeated BatchPutDocItem docs = 2;
+  string request_id = 3;
+}
+
 message PutNodeRequest {
   string tenant_id = 1;
   string graph = 2;
   string node_id = 3;
   bytes json = 4;
   string request_id = 5;
+  // Même condition que PutDocRequest, sur le nœud.
+  oneof condition {
+    string if_version = 6;
+    bool if_absent = 7;
+  }
 }
 
 message GetNodeRequest {
@@ -267,8 +371,21 @@ message GetNodeRequest {
   string node_id = 3;
 }
 
+// `version` : comme GetDocResponse, pour l'`if_version` d'un PutNode.
 message GetNodeResponse {
   bytes json = 1;
+  string version = 2;
+}
+
+// Supprime un nœud et, dans la même écriture atomique, toutes les arêtes qui
+// en partent ou y arrivent, avec leurs entrées d'adjacence : AddEdge refuse une
+// arête vers un nœud absent, DeleteNode n'en laisse donc aucune derrière lui.
+// Supprimer un nœud absent n'est pas une erreur, comme DeleteEdge et DeleteDoc.
+message DeleteNodeRequest {
+  string tenant_id = 1;
+  string graph = 2;
+  string node_id = 3;
+  string request_id = 4;
 }
 
 // Un triplet (from, label, to) désigne au plus une arête : l'index d'adjacence
@@ -314,17 +431,32 @@ message DeleteEdgeRequest {
   string request_id = 4;
 }
 
+// `include_nodes` et `include_edges` font porter à chaque voisin le json de
+// son nœud et les propriétés de son arête, lus sous la même vue que la page :
+// une transaction sur tikv, un instantané sur rocksdb. Absents, la réponse
+// reste celle d'avant : des identifiants seuls. limits.max_page_size borne le
+// nombre de lectures, comme il borne la page.
 message NeighborsOutRequest {
   string tenant_id = 1;
   string graph = 2;
   string from = 3;
   string label = 4;
   PageRequest page = 5;
+  bool include_nodes = 6;
+  bool include_edges = 7;
 }
 
+// `node_json` est le json du voisin, celui que rend GetNode ; `edge_json`, les
+// propriétés seules de l'arête, celles que rend GetEdge.json. Chacun n'est
+// présent que si la requête l'a demandé et que l'enregistrement existe : une
+// arête orpheline, laissée par une version antérieure à la cascade de
+// DeleteNode, rend son voisin sans `node_json` plutôt que de faire échouer la
+// page. Ni l'un ni l'autre ne passe par le cache de GetNode.
 message Neighbor {
   string node_id = 1;
   string edge_id = 2;
+  optional bytes node_json = 3;
+  optional bytes edge_json = 4;
 }
 
 // Sans total, comme les autres listages non documentaires : voir
@@ -334,12 +466,15 @@ message NeighborsOutResponse {
   PageResponse page = 2;
 }
 
+// `include_nodes` et `include_edges` : comme NeighborsOutRequest.
 message NeighborsInRequest {
   string tenant_id = 1;
   string graph = 2;
   string to = 3;
   string label = 4;
   PageRequest page = 5;
+  bool include_nodes = 6;
+  bool include_edges = 7;
 }
 
 message NeighborsInResponse {
@@ -373,12 +508,33 @@ message UploadRequest {
   string updated_at = 10;
 }
 
+// Une plage d'octets, et la reprise d'un téléchargement rompu (spec §7.5).
+//
+// `offset` : le premier octet servi, 0 par défaut. Égal à la taille, le flux
+// est vide et réussit — la reprise d'un téléchargement déjà complet ; au-delà,
+// OUT_OF_RANGE, raison `out_of_range`.
+// `length` : le nombre d'octets servis au plus, jusqu'à la fin du fichier
+// absent ; une plage qui dépasse la fin s'arrête à la fin. Présent et nul, il
+// est refusé en INVALID_ARGUMENT : un client qui le pose toujours, à 0 pour
+// « tout », recevrait sinon un flux vide sans erreur.
+// `if_version` : ne servir que si la version publiée est celle-ci — la
+// `version` qu'a rendue Stat —, sinon FAILED_PRECONDITION, raison
+// `version_mismatch`. C'est ce qui interdit de recoller la suite d'une
+// nouvelle version au début de l'ancienne. Un fichier absent reste NOT_FOUND.
+// Présent et vide, il est refusé en INVALID_ARGUMENT.
+//
+// Un serveur antérieur ignore les trois champs et sert le fichier entier.
 message DownloadRequest {
   string tenant_id = 1;
   string bucket = 2;
   string file_id = 3;
+  uint64 offset = 4;
+  optional uint64 length = 5;
+  optional string if_version = 6;
 }
 
+// Les morceaux de la plage, dans l'ordre. Leur découpage n'est pas promis :
+// le premier et le dernier d'une plage sont coupés à ses bornes.
 message DownloadResponse {
   bytes chunk = 1;
 }
@@ -389,12 +545,17 @@ message StatRequest {
   string file_id = 3;
 }
 
+// `version` : la version publiée du fichier, à recopier dans l'`if_version`
+// d'un Download pour reprendre la même. Opaque, à comparer seulement pour
+// l'égalité ; chaque Upload validé en change, même d'un contenu identique.
+// Vide : serveur antérieur, qui ne la rend pas.
 message StatResponse {
   uint64 size_bytes = 1;
   string content_type = 2;
   bytes checksum = 3;
   string created_at = 4;
   string updated_at = 5;
+  string version = 6;
 }
 
 // Supprimer un fichier absent n'est pas une erreur. Un file_id jamais validé
@@ -416,11 +577,14 @@ service DocumentService {
   rpc ListDoc(ListDocRequest) returns (ListDocResponse);
   rpc QueryDoc(QueryDocRequest) returns (QueryDocResponse);
   rpc ListCollections(ListCollectionsRequest) returns (ListCollectionsResponse);
+  rpc BatchGetDoc(BatchGetDocRequest) returns (BatchGetDocResponse);
+  rpc BatchPutDoc(BatchPutDocRequest) returns (google.protobuf.Empty);
 }
 
 service GraphService {
   rpc PutNode(PutNodeRequest) returns (google.protobuf.Empty);
   rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
+  rpc DeleteNode(DeleteNodeRequest) returns (google.protobuf.Empty);
   rpc AddEdge(AddEdgeRequest) returns (google.protobuf.Empty);
   rpc GetEdge(GetEdgeRequest) returns (GetEdgeResponse);
   rpc DeleteEdge(DeleteEdgeRequest) returns (google.protobuf.Empty);
