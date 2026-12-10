@@ -13,13 +13,13 @@ to stay forward-compatible. Every variant implements `std::error::Error`, so
 | Variant | Raised when |
 | ------- | ----------- |
 | `Status { operation, status }` | a gRPC call returned a non-OK status; carries the raw `tonic::Status`, so nothing is lost compared with calling the generated client directly |
-| `Config { message, source }` | the client is misconfigured, detected by `RociaDbBuilder` **before** any connection is attempted |
+| `Config { message, source }` | the client is misconfigured, detected by `RociaDbBuilder` before any connection is attempted — except a missing `AUTH_*` value or a zero `request_timeout`, which `build()` only checks once it has connected |
 | `Connection { message, source }` | a genuine dial or transport failure: DNS, a refused or reset connection, a connect timeout, a TLS handshake |
 | `Auth { message, source }` | obtaining or refreshing the upstream token failed |
 | `Encode { context, source }` | a value could not be serialized to JSON before being sent |
-| `Decode { context, source }` | a value received from upstream could not be decoded: a JSON payload (for a page of documents the message leads with `"item <index>: "`, naming the offending position), or — with `context: "file timestamp"` — a `FileTimestamp` a caller asked to parse and that is not RFC 3339 |
+| `Decode { context, source }` | a value received from upstream could not be decoded: a JSON payload (for a page of documents the message leads with `"item <index>: "`, naming the offending position; for `batch_get_documents`, with `"documents[<index>]: "`, its position among the documents found), or — with `context: "file timestamp"` — a `FileTimestamp` a caller asked to parse and that is not RFC 3339 |
 | `Io { context, source }` | an I/O handle **you** handed over failed, carrying the `std::io::Error`: an `Err` item from `upload_file_chunked`'s chunk stream, or a writer that refused the bytes of a `download_file_verified_to` |
-| `Validation(String)` | a client-side rule about the *data* of one call was violated before any network call |
+| `Validation(String)` | a client-side rule about the *data* of one call was violated — before any network call, except for an `upload_file_chunked` stream whose length disagrees with the declared size, which is only seen while the stream is read and sent |
 | `ChecksumMismatch { expected, actual }` | a verified download's SHA-256 digest disagrees with the stored checksum |
 | `SizeMismatch { expected, actual }` | a verified download's byte count disagrees with the stored `size_bytes` |
 | `PathLengthMismatch { expected, actual }` | a `shortest_path` by steps came back with a path of another length than the number of steps: the server does not apply steps (rocia-db before 1.1.0-rc.2) |
@@ -38,11 +38,11 @@ regardless. See [files](files.md#what-filetimestamp-assumes-and-what-it-does-whe
 
 ### `Config` vs `Connection` vs `Validation`
 
-Three variants carry no gRPC status because nothing ever reached the server,
-and the boundary between them is the one worth knowing. A `Config` error is
-fixed by changing how the client is built, a `Connection` error by fixing
-the network or the server, a `Validation` error by changing the arguments of
-one call.
+Three variants carry no gRPC status because the SDK raised them itself, not
+the server, and the boundary between them is the one worth knowing. A
+`Config` error is fixed by changing how the client is built, a `Connection`
+error by fixing the network or the server, a `Validation` error by changing
+the arguments of one call.
 
 | Failure | Variant |
 | ------- | ------- |
@@ -51,7 +51,15 @@ one call.
 | a `ClientTlsConfig` the endpoint rejects | `Config` |
 | a zero `connect_timeout`, `request_timeout` or `max_file_bytes` | `Config` |
 | a failed dial, a DNS failure, a refused connection | `Connection` |
-| a file over `max_file_bytes`, a zero page limit, an empty `if_version`, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
+| a file over `max_file_bytes`, a zero page limit, an empty batch to `batch_get_documents` or `batch_put_documents`, an empty `if_version` (a write condition or a `DownloadRange`), a zero `DownloadRange` length, a zero `max_hops`, path steps alongside a non-blank label, a waypoint or a smaller `max_hops`, a chunk stream whose length disagrees with the declared size | `Validation` |
+
+Every `Validation` but the last is raised before anything is sent. The chunk
+stream's can only be seen while the stream is read, so part of the file may
+already have gone out — but never all of it: `upload_file_chunked` holds back
+the chunk that would complete the declared size until the stream has ended, so
+the server never receives a complete upload and publishes nothing; the file
+already under that `file_id`, if any, is left as it was. See
+[the upload tiers](files.md#the-three-upload-tiers).
 
 ### `Io`
 
@@ -154,12 +162,17 @@ The SDK has no predicate for these three codes: compare `code()` with
 `UNAVAILABLE` the SDK raised itself, because it could not reach a server at
 all, carries no `reason`.
 
-`DEADLINE_EXCEEDED` is the one code the SDK itself can produce without the
-server saying anything: it is what a
-[`request_timeout`](transport.md#request-timeout) expiring looks like. It is
-therefore the one `Status` whose `reason()` is `None` — there was no server
-trailer to read it from. Anything branching on `reason()` has to handle that,
-which is the second reason to prefer `code()` for control flow.
+Not every `Status` comes from the server, and one that does not has no
+`reason()` — there was no server trailer to read it from. Besides the
+transport's `UNAVAILABLE` above, two are worth knowing: `DEADLINE_EXCEEDED`,
+which is what a
+[`request_timeout`](transport.md#request-timeout) expiring looks like, and
+`OUT_OF_RANGE` for a response message over the client's
+`max_decoding_message_size` (4 MiB unless the builder raised it), which tonic
+refuses as it arrives. The server's own `OUT_OF_RANGE` — an offset past the
+end of a file — carries `out_of_range`, so `reason()` is what tells the two
+apart. Anything branching on `reason()` has to handle `None`, which is the
+second reason to prefer `code()` for control flow.
 
 ## Predicates
 
@@ -211,14 +224,17 @@ surface on *any* call, reads included: `get_document`,
 `download_file_range` can all return it. A retry policy that wraps only mutating
 calls will be caught out by one on a plain read.
 
-`put_document`, `batch_put_documents` and `delete_document` absorb transient
-conflicts with up to **5 internal server-side retries** before surfacing
-`ABORTED`. Every other
-write — `put_node` / `put_nodes`, `delete_node`, `add_edge` / `add_edges`,
-`delete_edge`, `upload_file`, `delete_file` — and every read has no such cushion and can
-return it on the very first conflict. What the caller has to do is identical
-either way; the internal retries only raise how much contention it takes to
-see one.
+`put_document`, `batch_put_documents` and `delete_document` absorb a write
+conflict on the document's own transaction: the server runs that transaction
+**up to five times in all** — the first attempt and four retries, 10, 20, 40
+and 80 ms apart plus a few milliseconds of jitter — before surfacing
+`ABORTED`. Only a conflict is retried, and only on that transaction: not one
+on the `request_id` bookkeeping around it (below), and no other error. Every
+other write — `put_node` / `put_nodes`, `delete_node`, `add_edge` /
+`add_edges`, `delete_edge`, `upload_file`, `delete_file` — and every read has
+no such cushion and can return it on the very first conflict. What the
+caller has to do is identical either way; the server's retries only raise
+how much contention it takes to see one.
 
 **"Transient" does not mean "nothing was written."** A document write, its
 index entries, its collection counter and its idempotency marker commit

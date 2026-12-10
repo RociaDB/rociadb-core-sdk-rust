@@ -19,7 +19,7 @@ not protect it.
   works normally, which is enough to build a full read-only exploration
   console.
 - **admin** — the scope used to create and rotate `rocia-idp` service
-  accounts through its own account-management API — is refused on **all 24
+  accounts through its own account-management API — is refused on **all 27
   RPCs**, reads included. It has no business talking to the data plane.
 
 So if a *read* unexpectedly returns `PERMISSION_DENIED`, this is almost
@@ -64,12 +64,22 @@ same cause as everywhere else.
 
 ### The registry is a side effect of writes
 
-**A tenant id appears here only after one of the 9 write calls has actually
-committed data under it**, never before. A tenant that has only ever been
+**A tenant id appears here only after one of the 9 write RPCs listed above
+has succeeded under it**, never before. A tenant that has only ever been
 read from does not show up: there is nothing to list for it. Registration
 also follows the write rather than preceding it, so a call rejected before
 storage is reached — a missing required field, an oversized identifier, any
 other `INVALID_ARGUMENT` — registers nothing.
+
+**A delete registers its tenant even when it found nothing.**
+`delete_document`, `delete_node` and `delete_edge` succeed on a target that
+does not exist, and that success lists the tenant like any other write — an
+empty tenant, until the garbage-collection pass described below drops it.
+`delete_file` on a file that is not there is the exception: it registers
+nothing. Registration is also a second write the server makes after the
+call's own; if that one fails, the server logs it and the call still
+succeeds, so a tenant can, rarely, hold data without being listed until its
+next write.
 
 ### Deletion lags behind emptying a tenant
 

@@ -109,13 +109,14 @@
 //!   `UNAUTHENTICATED` triggers one coalesced token refresh and is then
 //!   re-issued exactly once. A caller only sees that status when the second
 //!   attempt fails too, or when the refresh itself did. The same applies to
-//!   the two calls that open a stream but have not yet handed anything over:
+//!   the calls that open a stream but have not yet handed anything over:
 //!   [`upload_file`](RociaDbClient::upload_file), whose buffer it owns and can
 //!   re-send under the same idempotency key, and the opening call of
 //!   [`download_file_stream`](RociaDbClient::download_file_stream) (so also
 //!   [`download_file`](RociaDbClient::download_file),
 //!   [`download_file_verified`](RociaDbClient::download_file_verified) and
-//!   [`download_file_verified_to`](RociaDbClient::download_file_verified_to)).
+//!   [`download_file_verified_to`](RociaDbClient::download_file_verified_to))
+//!   and of [`download_file_range`](RociaDbClient::download_file_range).
 //! - **A pre-flight refresh before every streaming RPC.** An upload or
 //!   download whose cached token has less than a few seconds of life left
 //!   refreshes it before opening the call, so a stream never starts on a token
@@ -248,6 +249,11 @@
 //!   [`upload_file_chunked`](RociaDbClient::upload_file_chunked) chunk stream
 //!   and the `source` of [`RociaDbError::Io`]. Part of `std`, so the caveat is
 //!   theoretical for this one.
+//! - `prost::Message`, which [`Neighbor`] implements to keep the protobuf
+//!   encoding it had in 2.0.0. The encoded bytes are covered by this crate's
+//!   promise; the trait belongs to the `prost` release line this crate
+//!   depends on (0.14), and using it on a `Neighbor` takes a direct
+//!   dependency on that same line.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -664,7 +670,15 @@ impl WriteOptions {
 ///
 /// **A server older than rocia-db 1.1.0 ignores the condition and writes
 /// anyway**, as if none had been set. A version read back as `None` (see
-/// [`Versioned::version`]) is the sign that you are talking to one.
+/// [`Versioned::version`]) is the sign that the instance which answered the
+/// read is one. **During a rolling upgrade, a version read from a 1.1
+/// instance says nothing about the instance the write reaches**: an older one
+/// writes over whatever is stored, and the call succeeds. Rely on a condition
+/// only once no instance older than 1.1.0 is left. Until then, a document can
+/// be written as a one-document
+/// [`batch_put_documents`](RociaDbClient::batch_put_documents), which an older
+/// instance refuses with `UNIMPLEMENTED` rather than write without its
+/// condition; that call binds no graph node, and nodes have no equivalent.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WriteCondition {
@@ -722,7 +736,9 @@ pub struct Versioned<T> {
     /// The version of the stored item: a fingerprint of its content, so two
     /// items with the same content have the same version. Opaque — compare it
     /// for equality only. `None` from a server older than rocia-db 1.1.0,
-    /// which does not report one (and ignores write conditions).
+    /// which does not report one (and ignores write conditions). Either way it
+    /// describes the instance that answered the read, not the one a later
+    /// write reaches: see [`WriteCondition`] on a rolling upgrade.
     pub version: Option<String>,
 }
 
@@ -1023,13 +1039,13 @@ impl RociaDbBuilder {
     /// same is true of each attempt made by
     /// [`RociaDbClient::retry`].
     ///
-    /// The file transfers are deliberately **not** covered — neither the two
-    /// streaming RPCs themselves ([`upload_file_stream`],
-    /// [`download_file_stream`]) nor the [`upload_file`],
-    /// [`upload_file_chunked`], [`download_file`], [`download_file_verified`]
-    /// and [`download_file_verified_to`] helpers built on them (the
-    /// `stat_file` call the last two make first is a unary RPC and is
-    /// covered).
+    /// The file transfers are deliberately **not** covered — neither the calls
+    /// that open the two streaming RPCs directly ([`upload_file_stream`],
+    /// [`download_file_stream`], [`download_file_range`]) nor the
+    /// [`upload_file`], [`upload_file_chunked`], [`download_file`],
+    /// [`download_file_verified`] and [`download_file_verified_to`] helpers
+    /// built on them (the `stat_file` call the last two make first is a unary
+    /// RPC and is covered).
     /// How long a stream the caller is feeding or draining may take is a
     /// property of that stream's own data rate, not of the SDK, and a
     /// deadline meant for a single unary round trip would abort a perfectly
@@ -1040,6 +1056,7 @@ impl RociaDbBuilder {
     /// [`upload_file_chunked`]: RociaDbClient::upload_file_chunked
     /// [`upload_file_stream`]: RociaDbClient::upload_file_stream
     /// [`download_file`]: RociaDbClient::download_file
+    /// [`download_file_range`]: RociaDbClient::download_file_range
     /// [`download_file_stream`]: RociaDbClient::download_file_stream
     /// [`download_file_verified`]: RociaDbClient::download_file_verified
     /// [`download_file_verified_to`]: RociaDbClient::download_file_verified_to
@@ -1126,9 +1143,20 @@ impl RociaDbBuilder {
     ///   contract makes no promise about that slicing (see
     ///   [`DownloadResponse`]), so a deployment is free to choose it.
     ///
-    /// Exceeding the ceiling surfaces as a decode failure from tonic, not as a
-    /// [`RociaDbError::Validation`]: the client cannot know a message was too
-    /// big until it arrives.
+    /// A message over the ceiling fails the call with a
+    /// [`RociaDbError::Status`] of code
+    /// [`OutOfRange`](tonic::Code::OutOfRange) and no
+    /// [`reason`](RociaDbError::reason): tonic refuses the message as it
+    /// arrives, so this is neither a [`RociaDbError::Decode`] nor a
+    /// [`RociaDbError::Validation`] — the client cannot know a message was too
+    /// big before then. The missing `reason` is what tells it apart from an
+    /// `OUT_OF_RANGE` the server sent, which carries `out_of_range`. A unary
+    /// call returns nothing of its response. A download's messages are its
+    /// chunks, so the call that opens the stream succeeds and the first chunk
+    /// over the ceiling fails
+    /// [`Streaming::message`](tonic::codec::Streaming::message) with that raw
+    /// [`Status`]; [`download_file`](RociaDbClient::download_file) and the
+    /// verified downloads return it as a [`RociaDbError::Status`].
     ///
     /// # This is a memory bound, so raising it costs something
     ///
@@ -1422,7 +1450,8 @@ impl RociaDbClient {
     /// with any concurrent refresh) and the call is re-issued a single time,
     /// so a caller normally sees that status only when the retry failed too.
     /// [`RociaDbClient::upload_file`] and the opening call of
-    /// [`RociaDbClient::download_file_stream`] do the same, and every
+    /// [`RociaDbClient::download_file_stream`] and
+    /// [`RociaDbClient::download_file_range`] do the same, and every
     /// streaming call refreshes up front when its token is nearly expired.
     /// A background task also refreshes the token before it expires, and
     /// retries on a short backoff when a refresh fails.

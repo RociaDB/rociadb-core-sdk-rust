@@ -67,9 +67,12 @@ http = "1"
 # then surfaces a confusing auth error even though the CA was provisioned
 # correctly at the OS level. Keep both crates reading from the OS trust store.
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
-# Nothing in `src/` names `prost` directly; the generated code does, for
-# `::prost::Message` and `::prost::alloc::*`, which is why it is a regular
-# dependency and not a build dependency. There is deliberately no
+# The generated code names `prost`, for `::prost::Message` and
+# `::prost::alloc::*`, and so does `Neighbor` in `src/graph.rs`, which derives
+# `::prost::Message` to keep its 2.0.0 encoding: that is why it is a regular
+# dependency and not a build dependency, and why moving to another `prost`
+# release line changes a trait implementation callers can see. There is
+# deliberately no
 # `prost-types`: `google.protobuf.Empty` is the only well-known type the
 # `.proto` imports and prost maps it to `()`, so no generated item names a
 # `prost_types` type.

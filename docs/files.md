@@ -87,8 +87,8 @@ handles that in two ways:
   ahead with the cached token, which may well still be valid; if it is not, the
   server says `UNAUTHENTICATED` and that reaches you.
 - `upload_file` and the call that *opens* a download (so `download_file_stream`,
-  `download_file`, `download_file_verified` and `download_file_verified_to`)
-  additionally get the same
+  `download_file_range`, `download_file`, `download_file_verified` and
+  `download_file_verified_to`) additionally get the same
   refresh-and-retry a unary RPC gets: an `UNAUTHENTICATED` answer triggers one
   coalesced refresh and one re-issue. `upload_file` can do this because it owns
   its buffer and re-sends under the same `request_id`, so a replay that lands on
@@ -594,9 +594,9 @@ it arrives and compare the digest against `stat_file`'s `checksum` at the end.
 | `size_bytes` | `u64` | the stored file's length, which the server checked against the chunks it received |
 | `content_type` | `String` | the MIME type the uploader declared, recorded without ever being confirmed against the bytes |
 | `checksum` | `Vec<u8>` | the SHA-256 digest the uploader declared, 32 raw bytes, **never verified by the server** |
-| `created_at` | `FileTimestamp` | when this `file_id` was first uploaded |
-| `updated_at` | `FileTimestamp` | when it was most recently uploaded — equal to `created_at` until the file is replaced |
-| `version` | `Option<String>` | the published version, new on every committed upload; `None` from a server older than rocia-db 1.1.0 |
+| `created_at` | `FileTimestamp` | when the published version was committed — the server stamps both dates on every upload that brings none, a replacement included — or the date its uploader supplied |
+| `updated_at` | `FileTimestamp` | the same commit time, so equal to `created_at` unless the uploader supplied the dates |
+| `version` | `Option<String>` | the published version, new on every committed upload; `None` when the instance that answered is older than rocia-db 1.1.0 |
 
 It describes the **published** version, so an upload still in flight is
 `NOT_FOUND` here until its stream has been received in full.
@@ -604,9 +604,14 @@ It describes the **published** version, so an upload still in flight is
 `version` names that published version. **Every committed upload changes it,
 identical bytes included**: it says "the same upload", not "the same content"
 — a document's version is the other way round. It is opaque, so compare it for
-equality and nothing else. A file stored before the server tracked versions
-reports the fixed value `"legacy"`, which no later upload can carry. A server
-older than 1.1.0 sends none, and `version` is `None`. It is the value
+equality and nothing else. A file whose last upload predates the server's
+upload generations (rocia-db 1.0.0-rc.17) reports the fixed value `"legacy"`,
+which no later upload can carry; a file uploaded by rocia-db 1.0.0 already
+has a version of its own, which a 1.1.0 server reports. A server older than
+1.1.0 sends none, and `version` is `None` — a fact about the instance that
+answered: during a rolling upgrade, one `stat_file` can report a version and
+the next none for the same file, and the two `FileMetadata` then compare
+unequal. It is the value
 `DownloadRange::with_if_version` takes — see [Part of a file, and resuming a
 download](#part-of-a-file-and-resuming-a-download).
 
@@ -632,9 +637,10 @@ if SystemTime::now().duration_since(updated)? > Duration::from_secs(24 * 3_600) 
 }
 
 // Compare timestamps as instants, never as strings: two spellings of one
-// instant are not the same text.
-if metadata.updated_at.system_time()? > metadata.created_at.system_time()? {
-    println!("this file has been replaced at least once");
+// instant are not the same text. The server stamps both with one commit
+// time, so two dates that differ were supplied by the uploader.
+if metadata.updated_at.system_time()? != metadata.created_at.system_time()? {
+    println!("dated by its uploader, a restore perhaps");
 }
 # Ok(())
 # }

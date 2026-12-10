@@ -29,10 +29,13 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// caller is expected to retry automatically — on any call, reads included
 /// (see [`RociaDbError::is_aborted`], and
 /// [`crate::RociaDbClient::retry`] for a helper that does it for you).
-/// [`DEADLINE_EXCEEDED`](tonic::Code::DeadlineExceeded) is the one code the
-/// SDK itself can produce without the server saying anything: it is what a
+/// Not every status comes from the server, and one that does not carries no
+/// `reason`: [`DEADLINE_EXCEEDED`](tonic::Code::DeadlineExceeded) is what a
 /// [`request_timeout`](crate::RociaDbBuilder::request_timeout) expiring looks
-/// like.
+/// like, [`OUT_OF_RANGE`](tonic::Code::OutOfRange) what a response over
+/// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size)
+/// looks like, and a call the transport could not complete is reported by
+/// tonic under a code of its own.
 ///
 /// Three of the variants carry no gRPC status, and the boundary between them
 /// is the one worth knowing:
@@ -51,8 +54,13 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// [`RociaDbError::Validation`] is a client-side *data* rule checked on a
 /// per-call argument (a zero page limit, a zero
 /// [`max_hops`](crate::ShortestPathOptions::max_hops), path
-/// [`steps`](crate::ShortestPathOptions::steps) alongside a label or
-/// waypoints, a file over
+/// [`steps`](crate::ShortestPathOptions::steps) alongside a non-blank label,
+/// waypoints or a smaller `max_hops`, an empty batch to
+/// [`batch_get_documents`](crate::RociaDbClient::batch_get_documents) or
+/// [`batch_put_documents`](crate::RociaDbClient::batch_put_documents), an
+/// empty [`WriteCondition::IfVersion`](crate::WriteCondition::IfVersion), a
+/// [`DownloadRange`](crate::DownloadRange) with a zero `length` or an empty
+/// `if_version`, a file over
 /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), a chunk stream
 /// whose length disagrees with the declared size — the one `Validation` case
 /// raised *after* bytes have gone out, since the mismatch can only be seen by
@@ -213,7 +221,10 @@ pub enum RociaDbError {
         context: &'static str,
         /// The deserialization error `serde_json` reported. For a page of
         /// documents its message leads with `"item <index>: "`, naming the
-        /// zero-based position of the offending item within the page. For a
+        /// zero-based position of the offending item within the page; for
+        /// [`batch_get_documents`](crate::RociaDbClient::batch_get_documents)
+        /// it leads with `"documents[<index>]: "`, the zero-based position
+        /// among the documents found, not among those asked for. For a
         /// file timestamp it is a message built by this crate — quoting the
         /// value and saying what is wrong with it — carried in the same type
         /// for want of a second one, with no JSON involved.
@@ -268,19 +279,30 @@ pub enum RociaDbError {
     /// page limit, a zero
     /// [`max_hops`](crate::ShortestPathOptions::max_hops), path
     /// [`steps`](crate::ShortestPathOptions::steps) alongside a non-blank
-    /// label, a waypoint or a smaller `max_hops`, a file over the
-    /// client's [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a
-    /// chunk stream whose total byte count does not match the declared
-    /// `size_bytes`.
+    /// label, a waypoint or a smaller `max_hops`, an empty batch to
+    /// [`batch_get_documents`](crate::RociaDbClient::batch_get_documents) or
+    /// [`batch_put_documents`](crate::RociaDbClient::batch_put_documents), an
+    /// empty [`WriteCondition::IfVersion`](crate::WriteCondition::IfVersion)
+    /// (from [`put_document`](crate::RociaDbClient::put_document),
+    /// [`batch_put_documents`](crate::RociaDbClient::batch_put_documents) or
+    /// [`put_nodes`](crate::RociaDbClient::put_nodes)), a zero
+    /// [`length`](crate::DownloadRange::length) or an empty
+    /// [`if_version`](crate::DownloadRange::if_version) for
+    /// [`download_file_range`](crate::RociaDbClient::download_file_range), a
+    /// file over the client's
+    /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a chunk
+    /// stream whose total byte count does not match the declared `size_bytes`.
     ///
     /// **All but the last are raised before any network call; the
-    /// chunk-stream mismatch is not.** A stream's total is only knowable by consuming it,
-    /// so that variant can arrive after some — or all — of the file has
-    /// already been sent, and the server may well have committed it. Do not
-    /// read a `Validation` error as "nothing was written": for
-    /// [`upload_file_chunked`](crate::RociaDbClient::upload_file_chunked),
-    /// confirm with [`stat_file`](crate::RociaDbClient::stat_file) before
-    /// concluding anything about the stored file.
+    /// chunk-stream mismatch is not.** A stream's total is only knowable by
+    /// consuming it, so that variant can arrive after part of the file has
+    /// already been sent — but never all of it:
+    /// [`upload_file_chunked`](crate::RociaDbClient::upload_file_chunked)
+    /// holds back the chunk that would complete the declared `size_bytes`
+    /// until the source has ended, so the server never receives a complete
+    /// upload. rocia-db publishes a file only once it has received every byte
+    /// declared for it, so it publishes nothing, and a file already under
+    /// that `file_id` is left as it was.
     ///
     /// This is about the arguments of a single call, not about how the
     /// client was built — a builder or environment mistake is
@@ -436,8 +458,11 @@ impl RociaDbError {
     /// | `UNAVAILABLE` | `purge_marks_stale` | yes, spaced, here or on another node |
     ///
     /// `docs/errors-and-retries.md` says more about each. `None` when the status carried no `reason` —
-    /// which is always the case for a `DEADLINE_EXCEEDED` the SDK's own
-    /// request timeout produced.
+    /// which is always the case for a status the client produced rather than
+    /// the server: a `DEADLINE_EXCEEDED` from the SDK's own request timeout,
+    /// an `OUT_OF_RANGE` for a response over
+    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size),
+    /// or what tonic reports for a call the transport could not complete.
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Status { status, .. } => status
@@ -474,6 +499,7 @@ impl RociaDbError {
     /// [`upload_file_stream`](crate::RociaDbClient::upload_file_stream),
     /// [`upload_file_chunked`](crate::RociaDbClient::upload_file_chunked) and
     /// a [`download_file_stream`](crate::RociaDbClient::download_file_stream)
+    /// or [`download_file_range`](crate::RociaDbClient::download_file_range)
     /// that fails mid-transfer — since the SDK cannot rebuild a caller's
     /// stream. Those get the pre-flight refresh instead.
     pub fn is_unauthenticated(&self) -> bool {
@@ -548,8 +574,10 @@ impl RociaDbError {
     /// [`crate::RociaDbClient::search_documents`] just as it can on a
     /// write. On [`crate::RociaDbClient::put_document`],
     /// [`crate::RociaDbClient::batch_put_documents`] and
-    /// [`crate::RociaDbClient::delete_document`] it surfaces only after the
-    /// server's own five internal retries are exhausted; every other write
+    /// [`crate::RociaDbClient::delete_document`] a write conflict on the
+    /// document's own transaction surfaces only after the server has run that
+    /// transaction five times — the first attempt and four retries; every
+    /// other write
     /// — [`crate::RociaDbClient::put_node`],
     /// [`crate::RociaDbClient::delete_node`],
     /// [`crate::RociaDbClient::add_edge`],
@@ -775,6 +803,21 @@ mod tests {
         assert!(
             !error(Code::FailedPrecondition, "tenant_purging").is_version_mismatch(),
             "a purge is FAILED_PRECONDITION too, and no new read fixes it"
+        );
+
+        for purge in ["installation_purging", "installation_purged"] {
+            assert!(
+                !error(Code::FailedPrecondition, purge).is_version_mismatch(),
+                "{purge} is FAILED_PRECONDITION too, and no new read fixes it"
+            );
+        }
+        let no_reason = RociaDbError::Status {
+            operation: "failed to upsert document",
+            status: Status::failed_precondition("refused"),
+        };
+        assert!(
+            !no_reason.is_version_mismatch(),
+            "the code alone does not make a version mismatch"
         );
         assert!(!error(Code::AlreadyExists, "already_exists").is_version_mismatch());
         assert!(!RociaDbError::validation("x").is_version_mismatch());

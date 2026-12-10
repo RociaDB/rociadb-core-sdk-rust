@@ -86,7 +86,9 @@ stops the batch like any other error. [Writing without
 overwriting](documents.md#writing-without-overwriting) has the full
 read-modify-write loop and the rules for its idempotency key; they hold for
 nodes too. A server older than rocia-db 1.1.0 reports no version and writes
-regardless of the condition.
+regardless of the condition — and during a rolling upgrade, a version read
+from a 1.1 instance does not stop a `put_nodes` from reaching one of those,
+so rely on a node condition only once no older instance is left.
 
 ### Deleting a node
 
@@ -344,11 +346,16 @@ for entry in &page.items {
   payload is never newer or older than the page that lists it, and the read
   goes to the store, not through the cache that serves `get_node`.
 - **A `None` payload** means one of three things the entry cannot tell
-  apart: the options did not ask for it; the server predates rocia-db 1.1.0,
-  which ignores the options and answers with ids alone; or, for `node_json`,
-  the edge is an orphan whose node is gone — left by a server older than the
-  cascade of `delete_node`. The neighbor is still listed rather than failing
-  the page.
+  apart: the options did not ask for it; the instance that answered predates
+  rocia-db 1.1.0, which ignores the options and answers with ids alone —
+  during a rolling upgrade, one page can carry payloads and the next none;
+  or the record is
+  missing from the store — for `node_json`, the edge is an orphan whose node
+  is gone. The server still lists such a neighbor rather than failing the
+  page, but its API never leaves an orphan behind: `add_edge` refuses an
+  edge to a missing node, and `delete_node`, the only call that removes a
+  node, takes the node's edges with it in the same atomic write. Only a store
+  altered outside the API can hold one.
 - **Pagination is `neighbors_*`'s own**: the same `limit` rules and the same
   cursor scoping, which the options are not part of.
 - **The page is one message.** Payloads included, it must fit in the
@@ -419,10 +426,13 @@ node, for example) with more data still to come. One extra safety net: they
 also stop if a cursor repeats **any** cursor already used in the same pass,
 which catches a multi-step cycle and not just an immediate repeat.
 
-Either shape fails the whole page with `NOT_FOUND` if a neighbor's node is
-deleted between the two calls, since the page is decoded as a unit — where
-`neighbor_entries_*`, reading the page and the nodes on one state, would
-list it with no `node_json`.
+Either shape fails as a whole with `NOT_FOUND` if a neighbor's node is
+deleted after the `neighbors_*` page listed it and before its own `GetNode`,
+since the page is decoded as a unit. `neighbor_entries_*` has no such
+window: it reads the page and the nodes on one state, and `delete_node`
+removes a node's edges in the same atomic write as the node, so a neighbor
+deleted with `delete_node` is not listed at all, rather than listed without
+its `node_json`.
 
 ## Shortest path
 
