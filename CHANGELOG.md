@@ -5,160 +5,13 @@ All notable changes to this crate are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.1.1] - Unreleased
-
-### Fixed
-
-- **A version, or its absence, describes the server instance that answered, now
-  documented.** During a rolling upgrade, `get_document_versioned` or
-  `get_node_versioned` can report a version from a 1.1.0 instance while the
-  conditional write that follows reaches an older one, which ignores the
-  condition and overwrites. So `Some` does not prove that `with_if_version` or
-  `with_if_absent` will be honoured. Rely on conditions once no older instance
-  is left, or write a document as a one-document `batch_put_documents`, which an
-  older instance refuses with `UNIMPLEMENTED`. Likewise, one file can be read
-  once with a `FileMetadata::version` and once without, and one page of
-  `neighbor_entries_*` can carry payloads while the next carries none.
-- **A comparison can leave documents out without an error, now documented.**
-  `range_index_building` is not the only time rocia-db 1.1.0's range index is
-  incomplete. A rocia-db 1.0 instance writes documents without entries in it, so
-  in two cases a `query_documents` with a `Gt`, `Gte`, `Lt` or `Lte` filter on
-  any field but `id` succeeds and can leave out any document whose current
-  value a 1.0 instance wrote after the index's background fill had passed it
-  (the fill indexes every value written before it reaches a document): during
-  a rolling upgrade, once one 1.1 instance has
-  filled the index, and after a downgrade to 1.0 and back. An `Eq`, `In` or
-  `Contains` filter beside it does not help. This lasts until the server's
-  operator reruns `POST /admin/index/rebuild` once no 1.0 instance is left. See
-  *Comparisons* in `docs/documents.md`.
-- **`FileMetadata::created_at` is the commit time of the published version, not
-  the date of the first upload.** rocia-db stamps both dates of an upload that
-  brings none with its commit time, a replacement included. `created_at`
-  therefore equals `updated_at` for every file the server dated, and moves on
-  every replacement. The docs, `stat_file`'s included, said it kept the first
-  upload's date, and the `docs/files.md` example that called a file with `updated_at` later than
-  `created_at` "replaced" never fired against a real server. Keep the first date
-  yourself, or pass it back with `FileUploadOptions::with_timestamps`; to tell
-  whether a file was re-uploaded, compare `version`. The test harness had the
-  same mistake and now stamps both dates.
-- **The 2.1.0 entry on `FileMetadata` equality is corrected in place.** It said
-  that two `FileMetadata` of the same bytes could now compare unequal, but a
-  re-upload the server dated already made them unequal in 2.0. 2.1.0 added two
-  new cases: a re-upload that kept its dates with
-  `FileUploadOptions::with_timestamps`, now unequal by `version`, and one
-  unchanged file read from a server older than rocia-db 1.1.0 (`version` is
-  `None`) and from a 1.1.0 server. Compare `checksum` and `size_bytes` to detect
-  a change of content, and compare `version` only when both reads report one.
-- **`FileMetadata::version` said a file stored before the server tracked
-  versions reports `"legacy"`.** Only a file whose last upload predates
-  rocia-db 1.0.0-rc.17, the server's upload generations, reports it; a file
-  uploaded by rocia-db 1.0.0 already has a version of its own, which a 1.1.0
-  server reports. Do not read `"legacy"` as "uploaded before 1.1.0".
-  `docs/files.md` is corrected the same way.
-- **`RociaDbBuilder::max_decoding_message_size` said a message over the ceiling
-  "surfaces as a decode failure from tonic".** It is a `RociaDbError::Status`
-  with code `OUT_OF_RANGE` and no `reason()`, never a `RociaDbError::Decode`,
-  unlike the server's `OUT_OF_RANGE` for an offset past the end of a file
-  (reason `out_of_range`). A request over the server's own size limit is
-  refused the same reason-less way, by the server's tonic, and raising
-  `max_decoding_message_size` does nothing for it. The call usually tells the
-  two apart — a large write is the request, a large read the response — though
-  a `query_documents` with a large filter can be either; the message names the
-  limit it applied, and when that is not the client's ceiling, the server
-  refused the request. The two can be equal (rocia-db 1.0 at its default
-  limits applies exactly 4 MiB, the client's default); a retry from a client
-  with a higher ceiling then tells, a refusal naming the same limit again being
-  the server's. On a download
-  the refused message is a chunk, so the
-  error comes from the stream,
-  not from the call that opens it. `batch_get_documents` and `docs/documents.md`
-  now name the code too, and `RociaDbError::reason()` and
-  `docs/errors-and-retries.md` no longer call `DEADLINE_EXCEEDED` the only
-  status without a `reason`.
-- **The size rules for `put_document`, `put_node`, `add_edge` and
-  `batch_put_documents` promised `INVALID_ARGUMENT` for any payload or batch
-  over the server's limits.** That holds only up to the largest request the
-  server decodes at all, a limit it derives from its `limits.*` settings and
-  never sets below 4 MiB. A larger request is refused by the server's tonic
-  before the RPC runs, as a `RociaDbError::Status` with code `OUT_OF_RANGE` and
-  no `reason()`, and raising `max_decoding_message_size` does nothing for it.
-  Code that reads `INVALID_ARGUMENT` from one of these writes as "too big" has
-  to read this `OUT_OF_RANGE` the same way. `docs/documents.md` and
-  `batch_put_documents` now say so.
-- **`download_file_range` was missing from the lists of calls it behaves like.**
-  Exactly like `download_file_stream`, as since 2.1.0, its opening call gets the
-  pre-flight token refresh and one replay after `UNAUTHENTICATED`, and
-  `request_timeout` does not apply to it. The crate documentation,
-  `RociaDbBuilder::request_timeout`, `RociaDbClient::refresh_auth_token`,
-  `RociaDbError::is_unauthenticated`, `docs/authentication.md`,
-  `docs/transport.md` and `docs/files.md` now name it; wrap a range download in
-  a `tokio::time::timeout` of your own if it needs a deadline.
-- **The lists of what raises `RociaDbError::Validation` were incomplete, and one
-  was wrong.** The documentation of `RociaDbError`, of its `Validation` variant
-  and the table in `docs/errors-and-retries.md` now also name the refusals 2.1.0
-  added, all raised before any call: an empty batch to `batch_get_documents` or
-  `batch_put_documents`, an empty `if_version` (a write condition or a
-  `DownloadRange`), and a `DownloadRange` with a zero `length`. The `Validation`
-  documentation also said a size mismatch in `upload_file_chunked` could follow
-  a file the server had already committed; since 2.0.0 the chunk that would
-  complete the declared size is held back, so nothing is published and a file
-  already stored under that `file_id` is unchanged. The guide's variant table no
-  longer says every `Config` error comes before a connection: a missing `AUTH_*`
-  value, a zero `request_timeout` or an OAuth2 HTTP client that cannot be built
-  is reported after `build()` has connected. Nor do `RociaDbError::Config`,
-  `RociaDbError::Connection` and `RociaDbBuilder::build`.
-- **The server tries a conflicting document write five times in all, not five
-  more times, now documented.** The docs and the 2.1.0 notes promised
-  `put_document`, `batch_put_documents` and `delete_document` five internal
-  retries. rocia-db 1.1.0 runs the document's transaction at most five times —
-  the first attempt and four retries, 10 to 80 ms apart — and only on a write
-  conflict, not on the `request_id` bookkeeping around it. Nothing changes for a
-  caller: `ABORTED` is still replayed. See `docs/errors-and-retries.md`.
-- **`DocumentInput::value` said the server requires a JSON object; it does
-  not.** A document body may be any JSON value, in a batch as with
-  `put_document`. Only an object's top-level fields are indexed, so a document
-  that is not an object is matched by no `search_documents` or `query_documents`
-  filter on a field of its body. `docs/documents.md` now lists the rule with the
-  other server-side rules.
-- **The graph guide said `neighbor_entries_*` list a neighbor whose node was
-  deleted, with no `node_json`; they do not list it at all**, because
-  `delete_node` removes the node's edges in the same atomic write, unless an
-  orphan edge leads to it (below).
-  `NeighborEntry` and the guide also no longer put a `None` `node_json` down to
-  a server "older than the cascade of `delete_node`": no rocia-db release
-  deletes a node without its edges. An orphan edge comes from a store altered
-  outside the API, or from a time when rocia-db 1.0 and 1.1 instances serve the
-  same `tikv` keyspace — a rolling upgrade, or a rolling return to 1.0 — during
-  which an `add_edge` served by a 1.0 instance, which does not lock its
-  endpoint nodes, can commit an edge to the node a `delete_node` removes at the
-  same moment. `delete_node`'s own documentation and the guide's *Deleting a
-  node* section say so too.
-- **`get_edge` called itself the only read that returns an edge's properties.**
-  Against rocia-db 1.1.0 or later, `neighbor_entries_out` and
-  `neighbor_entries_in` with `NeighborOptions::with_include_edges` return them
-  for a whole page of neighbors in one call.
-- **`list_tenants` said seven write calls register a tenant; rocia-db 1.1.0 has
-  nine.** `batch_put_documents` and `delete_node` register it too, as
-  `docs/tenancy.md` already said. Both now also say that a `delete_document`,
-  `delete_node` or `delete_edge` that finds nothing still lists its tenant,
-  empty, until the next garbage-collection pass. A `delete_file` that finds
-  nothing registers nothing, and a failed registry write on the server leaves a
-  tenant unlisted until its next write.
-- **`docs/tenancy.md` said an admin-scoped token is refused on all 24 RPCs; the
-  rocia-db 1.1.0 contract has 27**, as `docs/authentication.md` and the README
-  already said. The token is refused on every one of them.
-- **`Neighbor`'s `prost::Message` implementation is now documented as a foreign
-  item.** Its fields, derives, `serde` shape and encoded bytes are kept for the
-  2.x line. The `prost::Message` it implements is `prost` 0.14's, so calling
-  `encode_to_vec` or `decode` on a `Neighbor` needs a direct dependency on that
-  release line, on the terms of the crate's *Stability* section, which now lists
-  it.
-- The documentation of `RociaDbError::Decode` now says how a
-  `batch_get_documents` decode failure names its document: the message leads
-  with `documents[<index>]: `, its position among the documents found, not among
-  the ones asked for.
-
 ## [2.1.0] - 2026-12-10
+
+The package published to crates.io as 2.1.0 was built from commit `33ffdd7`,
+not from the commit the `v2.1.0` tag names (`3c8048c`). Their library code is
+identical. The package also carries the corrections to the documentation and
+the tests listed under *Fixed* below, which the tag does not: where an entry
+there says what the documentation said, it means the tag's.
 
 ### Added
 
@@ -370,6 +223,157 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crate documentation and `docs/files.md`. This crate no longer documents other
   SDKs: which SDK supports what, at which version, and how they differ, is listed
   in `rociadb-sdks`.
+
+### Fixed
+
+- **A version, or its absence, describes the server instance that answered, now
+  documented.** During a rolling upgrade, `get_document_versioned` or
+  `get_node_versioned` can report a version from a 1.1.0 instance while the
+  conditional write that follows reaches an older one, which ignores the
+  condition and overwrites. So `Some` does not prove that `with_if_version` or
+  `with_if_absent` will be honoured. Rely on conditions once no older instance
+  is left, or write a document as a one-document `batch_put_documents`, which an
+  older instance refuses with `UNIMPLEMENTED`. Likewise, one file can be read
+  once with a `FileMetadata::version` and once without, and one page of
+  `neighbor_entries_*` can carry payloads while the next carries none.
+- **A comparison can leave documents out without an error, now documented.**
+  `range_index_building` is not the only time rocia-db 1.1.0's range index is
+  incomplete. A rocia-db 1.0 instance writes documents without entries in it, so
+  in two cases a `query_documents` with a `Gt`, `Gte`, `Lt` or `Lte` filter on
+  any field but `id` succeeds and can leave out any document whose current
+  value a 1.0 instance wrote after the index's background fill had passed it
+  (the fill indexes every value written before it reaches a document): during
+  a rolling upgrade, once one 1.1 instance has
+  filled the index, and after a downgrade to 1.0 and back. An `Eq`, `In` or
+  `Contains` filter beside it does not help. This lasts until the server's
+  operator reruns `POST /admin/index/rebuild` once no 1.0 instance is left. See
+  *Comparisons* in `docs/documents.md`.
+- **`FileMetadata::created_at` is the commit time of the published version, not
+  the date of the first upload.** rocia-db stamps both dates of an upload that
+  brings none with its commit time, a replacement included. `created_at`
+  therefore equals `updated_at` for every file the server dated, and moves on
+  every replacement. The docs, `stat_file`'s included, said it kept the first
+  upload's date, and the `docs/files.md` example that called a file with `updated_at` later than
+  `created_at` "replaced" never fired against a real server. Keep the first date
+  yourself, or pass it back with `FileUploadOptions::with_timestamps`; to tell
+  whether a file was re-uploaded, compare `version`. The test harness had the
+  same mistake and now stamps both dates.
+- **The *Changed* entry above on `FileMetadata` equality is corrected in
+  place.** It first said that two `FileMetadata` of the same bytes could now
+  compare unequal, but a re-upload the server dated already made them unequal in
+  2.0. 2.1.0 added two new cases: a re-upload that kept its dates with
+  `FileUploadOptions::with_timestamps`, now unequal by `version`, and one
+  unchanged file read from a server older than rocia-db 1.1.0 (`version` is
+  `None`) and from a 1.1.0 server. Compare `checksum` and `size_bytes` to detect
+  a change of content, and compare `version` only when both reads report one.
+- **`FileMetadata::version` said a file stored before the server tracked
+  versions reports `"legacy"`.** Only a file whose last upload predates
+  rocia-db 1.0.0-rc.17, the server's upload generations, reports it; a file
+  uploaded by rocia-db 1.0.0 already has a version of its own, which a 1.1.0
+  server reports. Do not read `"legacy"` as "uploaded before 1.1.0".
+  `docs/files.md` is corrected the same way.
+- **`RociaDbBuilder::max_decoding_message_size` said a message over the ceiling
+  "surfaces as a decode failure from tonic".** It is a `RociaDbError::Status`
+  with code `OUT_OF_RANGE` and no `reason()`, never a `RociaDbError::Decode`,
+  unlike the server's `OUT_OF_RANGE` for an offset past the end of a file
+  (reason `out_of_range`). A request over the server's own size limit is
+  refused the same reason-less way, by the server's tonic, and raising
+  `max_decoding_message_size` does nothing for it. The call usually tells the
+  two apart — a large write is the request, a large read the response — though
+  a `query_documents` with a large filter can be either; the message names the
+  limit it applied, and when that is not the client's ceiling, the server
+  refused the request. The two can be equal (rocia-db 1.0 at its default
+  limits applies exactly 4 MiB, the client's default); a retry from a client
+  with a higher ceiling then tells, a refusal naming the same limit again being
+  the server's. On a download the refused message is a chunk, so the error
+  comes from the stream, not from the call that opens it. `batch_get_documents`
+  and `docs/documents.md`
+  now name the code too, and `RociaDbError::reason()` and
+  `docs/errors-and-retries.md` no longer call `DEADLINE_EXCEEDED` the only
+  status without a `reason`.
+- **The size rules for `put_document`, `put_node`, `add_edge` and
+  `batch_put_documents` promised `INVALID_ARGUMENT` for any payload or batch
+  over the server's limits.** That holds only up to the largest request the
+  server decodes at all, a limit it derives from its `limits.*` settings and
+  never sets below 4 MiB. A larger request is refused by the server's tonic
+  before the RPC runs, as a `RociaDbError::Status` with code `OUT_OF_RANGE` and
+  no `reason()`, and raising `max_decoding_message_size` does nothing for it.
+  Code that reads `INVALID_ARGUMENT` from one of these writes as "too big" has
+  to read this `OUT_OF_RANGE` the same way. `docs/documents.md` and
+  `batch_put_documents` now say so.
+- **`download_file_range` was missing from the lists of calls it behaves like.**
+  Exactly like `download_file_stream`, its opening call gets the pre-flight
+  token refresh and one replay after `UNAUTHENTICATED`, and
+  `request_timeout` does not apply to it. The crate documentation,
+  `RociaDbBuilder::request_timeout`, `RociaDbClient::refresh_auth_token`,
+  `RociaDbError::is_unauthenticated`, `docs/authentication.md`,
+  `docs/transport.md` and `docs/files.md` now name it; wrap a range download in
+  a `tokio::time::timeout` of your own if it needs a deadline.
+- **The lists of what raises `RociaDbError::Validation` were incomplete, and one
+  was wrong.** The documentation of `RociaDbError`, of its `Validation` variant
+  and the table in `docs/errors-and-retries.md` now also name the refusals this
+  release added, all raised before any call: an empty batch to
+  `batch_get_documents` or `batch_put_documents`, an empty `if_version` (a write
+  condition or a
+  `DownloadRange`), and a `DownloadRange` with a zero `length`. The `Validation`
+  documentation also said a size mismatch in `upload_file_chunked` could follow
+  a file the server had already committed; since 2.0.0 the chunk that would
+  complete the declared size is held back, so nothing is published and a file
+  already stored under that `file_id` is unchanged. The guide's variant table no
+  longer says every `Config` error comes before a connection: a missing `AUTH_*`
+  value, a zero `request_timeout` or an OAuth2 HTTP client that cannot be built
+  is reported after `build()` has connected. Nor do `RociaDbError::Config`,
+  `RociaDbError::Connection` and `RociaDbBuilder::build`.
+- **The server tries a conflicting document write five times in all, not five
+  more times, now documented.** The docs and these notes as first written
+  promised `put_document`, `batch_put_documents` and `delete_document` five
+  internal retries. rocia-db 1.1.0 runs the document's transaction at most five
+  times — the first attempt and four retries, 10 to 80 ms apart — and only on a
+  write conflict, not on the `request_id` bookkeeping around it. Nothing changes
+  for a caller: `ABORTED` is still replayed. See `docs/errors-and-retries.md`.
+- **`DocumentInput::value` said the server requires a JSON object; it does
+  not.** A document body may be any JSON value, in a batch as with
+  `put_document`. Only an object's top-level fields are indexed, so a document
+  that is not an object is matched by no `search_documents` or `query_documents`
+  filter on a field of its body. `docs/documents.md` now lists the rule with the
+  other server-side rules.
+- **The graph guide said `neighbor_entries_*` list a neighbor whose node was
+  deleted, with no `node_json`; they do not list it at all**, because
+  `delete_node` removes the node's edges in the same atomic write, unless an
+  orphan edge leads to it (below).
+  `NeighborEntry` and the guide also no longer put a `None` `node_json` down to
+  a server "older than the cascade of `delete_node`": no rocia-db release
+  deletes a node without its edges. An orphan edge comes from a store altered
+  outside the API, or from a time when rocia-db 1.0 and 1.1 instances serve the
+  same `tikv` keyspace — a rolling upgrade, or a rolling return to 1.0 — during
+  which an `add_edge` served by a 1.0 instance, which does not lock its
+  endpoint nodes, can commit an edge to the node a `delete_node` removes at the
+  same moment. `delete_node`'s own documentation and the guide's *Deleting a
+  node* section say so too.
+- **`get_edge` called itself the only read that returns an edge's properties.**
+  Against rocia-db 1.1.0 or later, `neighbor_entries_out` and
+  `neighbor_entries_in` with `NeighborOptions::with_include_edges` return them
+  for a whole page of neighbors in one call.
+- **`list_tenants` said seven write calls register a tenant; rocia-db 1.1.0 has
+  nine.** `batch_put_documents` and `delete_node` register it too, as
+  `docs/tenancy.md` already said. Both now also say that a `delete_document`,
+  `delete_node` or `delete_edge` that finds nothing still lists its tenant,
+  empty, until the next garbage-collection pass. A `delete_file` that finds
+  nothing registers nothing, and a failed registry write on the server leaves a
+  tenant unlisted until its next write.
+- **`docs/tenancy.md` said an admin-scoped token is refused on all 24 RPCs; the
+  rocia-db 1.1.0 contract has 27**, as `docs/authentication.md` and the README
+  already said. The token is refused on every one of them.
+- **`Neighbor`'s `prost::Message` implementation is now documented as a foreign
+  item.** Its fields, derives, `serde` shape and encoded bytes are kept for the
+  2.x line. The `prost::Message` it implements is `prost` 0.14's, so calling
+  `encode_to_vec` or `decode` on a `Neighbor` needs a direct dependency on that
+  release line, on the terms of the crate's *Stability* section, which now lists
+  it.
+- The documentation of `RociaDbError::Decode` now says how a
+  `batch_get_documents` decode failure names its document: the message leads
+  with `documents[<index>]: `, its position among the documents found, not among
+  the ones asked for.
 
 ## [2.0.0] - 2026-11-29
 
