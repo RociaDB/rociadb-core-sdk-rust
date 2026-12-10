@@ -117,6 +117,46 @@ async fn a_request_timeout_does_not_apply_to_a_streaming_download() {
     assert_eq!(bytes, b"payload");
 }
 
+/// `download_file_range` opens its stream exactly as `download_file_stream`
+/// does, so the same exemption holds for a part of a file.
+#[tokio::test]
+async fn a_request_timeout_does_not_apply_to_a_range_download() {
+    let server = FakeServer::start().await;
+    let client = server
+        .builder()
+        .request_timeout(Duration::from_millis(100))
+        .build_with_channel(server.channel())
+        .await
+        .expect("the client must build");
+    client
+        .upload_file(
+            TENANT,
+            "assets",
+            "slow.bin",
+            b"payload".as_slice(),
+            rociadb_sdk::FileUploadOptions::new(),
+        )
+        .await
+        .expect("the upload must succeed");
+    // Well past the deadline a unary call would be held to.
+    server.delay("Download", Duration::from_millis(400));
+
+    let mut stream = client
+        .download_file_range(
+            TENANT,
+            "assets",
+            "slow.bin",
+            rociadb_sdk::DownloadRange::new().with_offset(3),
+        )
+        .await
+        .expect("the documented exemption covers a range too");
+    let mut received = Vec::new();
+    while let Some(message) = stream.message().await.expect("the stream must complete") {
+        received.extend_from_slice(&message.chunk);
+    }
+    assert_eq!(received, b"load");
+}
+
 #[tokio::test]
 async fn retry_replays_an_aborted_write_with_the_same_request_id_until_it_lands() {
     let server = FakeServer::start().await;
@@ -286,6 +326,99 @@ async fn an_aborted_batch_item_surfaces_from_the_batch_helper() {
         )
         .await
         .expect("the replay must succeed");
+}
+
+/// The replay `docs/errors-and-retries.md` prescribes in *Edges around a busy
+/// node*, run as written there — the same edges, keys minted once outside the
+/// closure, the same closure, the same policy with its delays wound down —
+/// against one `ABORTED` edge write, the lock conflict of rocia-db 1.1.0.
+///
+/// `add_edges` sends its edges concurrently, so which edge is refused, and
+/// how many of the others land before the batch stops, is up to the
+/// scheduler. What holds whatever happens is asserted: two attempts, every
+/// call under its edge's own key, each edge written exactly once — the
+/// replay's calls for edges that had landed are absorbed on their key — and
+/// each edge there once afterwards.
+#[tokio::test]
+async fn the_busy_node_add_edges_replay_writes_each_edge_once() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let users = ["user:ada", "user:linus", "user:grace"];
+    client
+        .put_nodes(
+            TENANT,
+            "org",
+            std::iter::once("team:core")
+                .chain(users)
+                .map(|id| rociadb_sdk::NodeInput::new(id, json!({}))),
+        )
+        .await
+        .expect("the endpoints must exist first");
+    server.fail_next("AddEdge", 1, Code::Aborted);
+
+    let policy = fast_policy(25).with_retry_unavailable(true);
+    let edges: Vec<rociadb_sdk::EdgeInput> = users
+        .into_iter()
+        .map(|user| {
+            rociadb_sdk::EdgeInput::new(
+                format!("member:{user}"),
+                "team:core",
+                user,
+                "member",
+                json!({}),
+            )
+            .with_request_id(format!("import-7:member:{user}"))
+        })
+        .collect();
+
+    let attempts = std::cell::Cell::new(0u32);
+    client
+        .retry(&policy, || {
+            attempts.set(attempts.get() + 1);
+            let edges = edges.clone();
+            async { client.add_edges(TENANT, "org", edges).await }
+        })
+        .await
+        .expect("one ABORTED edge, then a replay of the whole batch, must land every edge");
+    assert_eq!(attempts.get(), 2, "one refused attempt, one replay");
+
+    let calls = server.calls_for("AddEdge");
+    for call in &calls {
+        let user = call
+            .str_field("edge_id")
+            .strip_prefix("member:")
+            .expect("an edge of the batch");
+        assert_eq!(
+            call.request_id.as_deref(),
+            Some(format!("import-7:member:{user}").as_str()),
+            "every attempt must carry the key minted for its edge"
+        );
+    }
+    // Every recorded call was refused, absorbed or written; one was refused.
+    assert_eq!(
+        calls.len() - 1 - server.absorbed_replays("AddEdge"),
+        users.len(),
+        "each edge must be written exactly once, the replay absorbing those that had landed"
+    );
+
+    let page = client
+        .neighbors_out(TENANT, "org", "team:core", "member", None, None)
+        .await
+        .expect("the read must succeed");
+    let mut listed: Vec<(String, String)> = page
+        .items
+        .into_iter()
+        .map(|neighbor| (neighbor.edge_id, neighbor.node_id))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("member:user:ada".to_string(), "user:ada".to_string()),
+            ("member:user:grace".to_string(), "user:grace".to_string()),
+            ("member:user:linus".to_string(), "user:linus".to_string()),
+        ]
+    );
 }
 
 #[tokio::test]

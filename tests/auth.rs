@@ -626,6 +626,58 @@ async fn a_nearly_expired_token_is_refreshed_before_a_download_opens() {
 }
 
 #[tokio::test]
+async fn a_nearly_expired_token_is_refreshed_before_a_range_download_opens() {
+    let idp = MockIdp::start_with_expires_in(INSIDE_THE_REFRESH_MARGIN_SECS).await;
+    let server = FakeServer::start().await;
+    let client = server.authenticated_client(&idp).await;
+    let bytes = payload(1024);
+    client
+        .upload_file(
+            TENANT,
+            BUCKET,
+            "preflight-range.bin",
+            bytes.clone(),
+            FileUploadOptions::new(),
+        )
+        .await
+        .expect("seeding must succeed");
+    // As for the whole download: the seeding upload's pre-flight minted
+    // token-2, so the range's own pre-flight is the one that mints token-3.
+    let issued_before = idp.requests();
+    server.accept_only_tokens(["token-3"]);
+    server.clear_calls();
+
+    let mut stream = client
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "preflight-range.bin",
+            DownloadRange::new().with_offset(1000),
+        )
+        .await
+        .expect("the pre-flight refresh must let the range open on the first attempt");
+    let mut received = Vec::new();
+    while let Some(message) = stream.message().await.expect("the stream must complete") {
+        received.extend_from_slice(&message.chunk);
+    }
+    assert_eq!(received, bytes[1000..]);
+
+    assert!(
+        idp.requests() > issued_before,
+        "the range's pre-flight must have refreshed, got {} requests against {issued_before} \
+         before it",
+        idp.requests()
+    );
+    let download = server.only_call("Download");
+    assert_eq!(
+        download.authorization.as_deref(),
+        Some("Bearer token-3"),
+        "the refresh must have happened before the call, so no replay was needed"
+    );
+    assert_eq!(download.field("offset"), &json!(1000));
+}
+
+#[tokio::test]
 async fn a_failed_pre_flight_refresh_lets_the_call_proceed_with_the_cached_token() {
     let idp = MockIdp::start_with_expires_in(INSIDE_THE_REFRESH_MARGIN_SECS).await;
     let server = FakeServer::start().await;

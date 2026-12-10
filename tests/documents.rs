@@ -56,6 +56,12 @@ async fn a_document_over_four_mebibytes_is_unreadable_at_the_default_decode_limi
         Some(Code::OutOfRange),
         "tonic reports an over-long message as OUT_OF_RANGE, got: {error}"
     );
+
+    assert_eq!(
+        error.reason(),
+        None,
+        "the refusal is tonic's, not the server's, so it carries no reason"
+    );
 }
 
 /// The other half, and the one that proves the setter reaches the generated
@@ -1319,6 +1325,39 @@ async fn batch_put_replay_with_the_same_request_id_and_list_is_absorbed() {
             .iter()
             .all(|call| call.request_id.as_deref() == Some("import-1"))
     );
+}
+
+/// The batch's key is scoped to its ordered list of documents. Two lists that
+/// differ only in where a `/` falls — `("a/b", "c")` and `("a", "b/c")` — are
+/// two lists: the server length-prefixes each segment of its target, so the
+/// same key over the second one is a new write, not a replay of the first.
+#[tokio::test]
+async fn a_batch_key_over_another_list_that_joins_alike_is_a_new_write() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let options = WriteOptions::new().with_request_id("import-2");
+    client
+        .batch_put_documents(
+            TENANT,
+            vec![DocumentInput::new("a/b", "c", json!({"n": 1}))],
+            options.clone(),
+        )
+        .await
+        .expect("the first batch must be written");
+    client
+        .batch_put_documents(
+            TENANT,
+            vec![DocumentInput::new("a", "b/c", json!({"n": 2}))],
+            options,
+        )
+        .await
+        .expect("another list under the same key must be written too");
+
+    let second: Value = client
+        .get_document(TENANT, "a", "b/c")
+        .await
+        .expect("the second batch's document must exist");
+    assert_eq!(second, json!({"n": 2}));
 }
 
 #[tokio::test]

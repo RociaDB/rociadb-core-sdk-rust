@@ -399,6 +399,38 @@ async fn delete_node_against_rocia_db_1_0_is_unimplemented() {
 }
 
 #[tokio::test]
+async fn shortest_path_against_rocia_db_1_0_is_unimplemented() {
+    let server = FakeServer::start().await;
+    server.act_as_rocia_db_1_0();
+    let client = server.client().await;
+    // A path exists, so only the missing RPC can explain the refusal.
+    client
+        .put_nodes(
+            TENANT,
+            GRAPH,
+            vec![
+                NodeInput::new("a", json!({})),
+                NodeInput::new("b", json!({})),
+            ],
+        )
+        .await
+        .expect("a 1.0 server writes nodes");
+    client
+        .add_edge(
+            TENANT,
+            GRAPH,
+            EdgeInput::new("e", "a", "b", "knows", json!({})),
+        )
+        .await
+        .expect("and edges");
+    let error = client
+        .shortest_path(TENANT, GRAPH, "a", "b", ShortestPathOptions::new())
+        .await
+        .expect_err("a 1.0 server has no ShortestPath: it came with 1.1.0-rc.1");
+    assert_eq!(error.code(), Some(Code::Unimplemented), "got: {error}");
+}
+
+#[tokio::test]
 async fn neighbors_out_and_in_page_in_both_directions() {
     let server = FakeServer::start().await;
     let client = server.client().await;
@@ -778,8 +810,8 @@ async fn neighbor_nodes_out_fails_the_whole_page_when_one_node_read_fails() {
     let client = server.client().await;
     seed_star(&client, 3).await;
     // One of the three `GetNode` calls answers NOT_FOUND — what a neighbor
-    // whose node disappeared between the two calls would look like. (The API
-    // has no node delete, so it is scripted rather than provoked.) The page is
+    // whose node a `delete_node` removed between the two calls would look
+    // like; the race is scripted rather than provoked. The page is
     // decoded as a unit, so the read fails instead of silently returning a
     // short page with the survivors.
     server.fail_next("GetNode", 1, tonic::Code::NotFound);
@@ -883,6 +915,44 @@ async fn list_tenants_reports_the_tenants_writes_registered() {
     assert_eq!(
         tenants.items,
         vec!["tenant-1".to_string(), "tenant-2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn list_tenants_lists_the_tenant_of_an_empty_delete_except_a_file_delete() {
+    // As on rocia-db 1.1.0: `delete_document`, `delete_node` and
+    // `delete_edge` register their tenant even when they find nothing, and
+    // `delete_file` of a file that is not there registers nothing.
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    client
+        .delete_document("tenant-doc", "c", "absent", WriteOptions::new())
+        .await
+        .expect("deleting an absent document must succeed");
+    client
+        .delete_node("tenant-node", GRAPH, "absent", WriteOptions::new())
+        .await
+        .expect("deleting an absent node must succeed");
+    client
+        .delete_edge("tenant-edge", GRAPH, "absent", WriteOptions::new())
+        .await
+        .expect("deleting an absent edge must succeed");
+    client
+        .delete_file("tenant-file", "b", "absent", WriteOptions::new())
+        .await
+        .expect("deleting an absent file must succeed");
+
+    let tenants = client
+        .list_tenants(None, None)
+        .await
+        .expect("listing tenants must succeed");
+    assert_eq!(
+        tenants.items,
+        vec![
+            "tenant-doc".to_string(),
+            "tenant-edge".to_string(),
+            "tenant-node".to_string(),
+        ]
     );
 }
 
@@ -2028,6 +2098,69 @@ async fn neighbor_entries_carry_only_the_requested_payloads() {
         Some(json!({"name": "hub"}))
     );
     assert_eq!(incoming.items[0].edge::<Value>().expect("valid JSON"), None);
+}
+
+#[tokio::test]
+async fn neighbors_out_and_in_ask_for_no_payload() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_weighted_star(&client).await;
+
+    client
+        .neighbors_out(TENANT, GRAPH, "hub", "member", None, None)
+        .await
+        .expect("the outgoing read must succeed");
+    client
+        .neighbors_in(TENANT, GRAPH, "b", "member", None, None)
+        .await
+        .expect("the incoming read must succeed");
+
+    // `Neighbor` has nowhere to put a payload, so one asked for would be read
+    // by the server and dropped by the client unseen: only the request shows it.
+    for rpc in ["NeighborsOut", "NeighborsIn"] {
+        let call = server.only_call(rpc);
+        assert_eq!(call.field("include_nodes"), &json!(false), "{rpc}");
+        assert_eq!(call.field("include_edges"), &json!(false), "{rpc}");
+    }
+}
+
+#[tokio::test]
+async fn neighbor_entries_in_carries_the_edge_properties_get_edge_returns() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    seed_weighted_star(&client).await;
+
+    let page = client
+        .neighbor_entries_in(
+            TENANT,
+            GRAPH,
+            "b",
+            "member",
+            None,
+            None,
+            NeighborOptions::new().with_include_edges(true),
+        )
+        .await
+        .expect("the neighbor read must succeed");
+    assert_eq!(page.items.len(), 1);
+    let entry = &page.items[0];
+    assert_eq!(
+        (entry.node_id.as_str(), entry.edge_id.as_str()),
+        ("hub", "e-b")
+    );
+    let edge = client
+        .get_edge::<Value>(TENANT, GRAPH, "e-b")
+        .await
+        .expect("the edge exists");
+    assert_eq!(
+        entry.edge::<Value>().expect("valid JSON"),
+        Some(edge.value),
+        "the properties get_edge returns, read with the page"
+    );
+    assert_eq!(entry.node::<Value>().expect("valid JSON"), None);
+    let call = server.calls_for("NeighborsIn").pop().expect("recorded");
+    assert_eq!(call.field("include_nodes"), &json!(false));
+    assert_eq!(call.field("include_edges"), &json!(true));
 }
 
 #[tokio::test]
