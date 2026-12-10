@@ -1162,8 +1162,9 @@ impl RociaDbBuilder {
     /// can be either. The message names the limit it applied: when that is
     /// not this ceiling, the server refused the request. The two can be equal
     /// — rocia-db 1.0 at its default limits applies exactly 4 MiB, this
-    /// ceiling's default — and then the size the message found is what tells:
-    /// the size of the request the call sent means the server. A unary
+    /// ceiling's default — and then a retry from a client built with a higher
+    /// ceiling tells: if it fails again naming the same limit, the server
+    /// refused the request. A unary
     /// call returns nothing of its response. A download's messages are its
     /// chunks, so the call that opens the stream succeeds and the first chunk
     /// over the ceiling fails

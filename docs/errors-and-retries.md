@@ -180,8 +180,9 @@ smaller request fixes; a large read points at the response, which
 be either. The message names the limit it applied: when that is not the
 client's ceiling, the server refused the request. The two can be equal —
 rocia-db 1.0 at its default limits applies exactly 4 MiB, the client's default
-— and then the size the message found is what tells: the size of the request
-the call sent means the server. Anything branching on
+— and then a retry from a client built with a higher
+`max_decoding_message_size` tells: if it fails again naming the same limit, the
+server refused the request. Anything branching on
 `reason()` has to handle `None`, which is the second reason to prefer `code()`
 for control flow.
 

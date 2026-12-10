@@ -66,8 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `query_documents` with a large filter can be either; the message names the
   limit it applied, and when that is not the client's ceiling, the server
   refused the request. The two can be equal (rocia-db 1.0 at its default
-  limits applies exactly 4 MiB, the client's default); the size the message
-  found then tells, the request's own size meaning the server. On a download
+  limits applies exactly 4 MiB, the client's default); a retry from a client
+  with a higher ceiling then tells, a refusal naming the same limit again being
+  the server's. On a download
   the refused message is a chunk, so the
   error comes from the stream,
   not from the call that opens it. `batch_get_documents` and `docs/documents.md`
