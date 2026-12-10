@@ -136,12 +136,16 @@ impl NeighborOptions {
 ///   upgrade, one page of a listing can carry payloads and the next none;
 /// - the record is missing from the store — for `node_json`, the edge is an
 ///   orphan whose node is gone. The server still lists the neighbor, with no
-///   payload, rather than failing the page. Its API never leaves an orphan
-///   behind: [`RociaDbClient::add_edge`] refuses an edge to a missing node,
-///   and [`RociaDbClient::delete_node`], the only call that removes a node,
-///   takes the node's edges with it in the same atomic write. Only a store
-///   altered outside the API can hold one; a neighbor deleted through the
-///   API is not listed at all.
+///   payload, rather than failing the page. Once every instance runs
+///   rocia-db 1.1.0, its API leaves no orphan behind:
+///   [`RociaDbClient::add_edge`] refuses an edge to a missing node, and
+///   [`RociaDbClient::delete_node`], the only call that removes a node, takes
+///   the node's edges with it in the same atomic write, so a neighbor deleted
+///   through the API is not listed at all. An orphan comes from one of two
+///   places: a rolling upgrade on the `tikv` backend, where an `add_edge`
+///   served by a rocia-db 1.0 instance, which does not lock its endpoint
+///   nodes, can commit an edge to the node a `delete_node` removes at the same
+///   moment; or a store altered outside the API.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborEntry {

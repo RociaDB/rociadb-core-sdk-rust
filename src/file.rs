@@ -1802,7 +1802,8 @@ impl RociaDbClient {
     }
 
     /// Return metadata for one stored file: its size, its recorded MIME type
-    /// and checksum, and when it was first and last written.
+    /// and checksum, its published version, and when that version was
+    /// committed (or the dates its uploader supplied).
     ///
     /// Reads the **published** version, so an upload still in flight is
     /// `NOT_FOUND` here until its stream has been received and validated in

@@ -352,10 +352,14 @@ for entry in &page.items {
   or the record is
   missing from the store — for `node_json`, the edge is an orphan whose node
   is gone. The server still lists such a neighbor rather than failing the
-  page, but its API never leaves an orphan behind: `add_edge` refuses an
-  edge to a missing node, and `delete_node`, the only call that removes a
-  node, takes the node's edges with it in the same atomic write. Only a store
-  altered outside the API can hold one.
+  page. Once every instance runs rocia-db 1.1.0, its API leaves no orphan
+  behind: `add_edge` refuses an edge to a missing node, and `delete_node`, the
+  only call that removes a node, takes the node's edges with it in the same
+  atomic write. An orphan comes from one of two places: a rolling upgrade on
+  the `tikv` backend, where an `add_edge` served by a rocia-db 1.0 instance,
+  which does not lock its endpoint nodes, can commit an edge to the node a
+  `delete_node` removes at the same moment; or a store altered outside the
+  API.
 - **Pagination is `neighbors_*`'s own**: the same `limit` rules and the same
   cursor scoping, which the options are not part of.
 - **The page is one message.** Payloads included, it must fit in the

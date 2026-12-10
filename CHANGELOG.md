@@ -23,8 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `range_index_building` is not the only time rocia-db 1.1.0's range index is
   incomplete. A rocia-db 1.0 instance writes documents without entries in it, so
   in two cases a `query_documents` with a `Gt`, `Gte`, `Lt` or `Lte` filter on
-  any field but `id` succeeds and leaves out every document whose current value
-  a 1.0 instance wrote: during a rolling upgrade, once one 1.1 instance has
+  any field but `id` succeeds and can leave out any document whose current
+  value a 1.0 instance wrote: during a rolling upgrade, once one 1.1 instance has
   filled the index, and after a downgrade to 1.0 and back. An `Eq`, `In` or
   `Contains` filter beside it does not help. This lasts until the server's
   operator reruns `POST /admin/index/rebuild` once no 1.0 instance is left. See
@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the date of the first upload.** rocia-db stamps both dates of an upload that
   brings none with its commit time, a replacement included. `created_at`
   therefore equals `updated_at` for every file the server dated, and moves on
-  every replacement. The docs said it kept the first upload's date, and the
-  `docs/files.md` example that called a file with `updated_at` later than
+  every replacement. The docs, `stat_file`'s included, said it kept the first
+  upload's date, and the `docs/files.md` example that called a file with `updated_at` later than
   `created_at` "replaced" never fired against a real server. Keep the first date
   yourself, or pass it back with `FileUploadOptions::with_timestamps`; to tell
   whether a file was re-uploaded, compare `version`. The test harness had the
@@ -47,11 +47,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged file read from a server older than rocia-db 1.1.0 (`version` is
   `None`) and from a 1.1.0 server. Compare `checksum` and `size_bytes` to detect
   a change of content, and compare `version` only when both reads report one.
+- **`FileMetadata::version` said a file stored before the server tracked
+  versions reports `"legacy"`.** Only a file whose last upload predates
+  rocia-db 1.0.0-rc.17, the server's upload generations, reports it; a file
+  uploaded by rocia-db 1.0.0 already has a version of its own, which a 1.1.0
+  server reports. Do not read `"legacy"` as "uploaded before 1.1.0".
+  `docs/files.md` is corrected the same way.
 - **`RociaDbBuilder::max_decoding_message_size` said a message over the ceiling
   "surfaces as a decode failure from tonic".** It is a `RociaDbError::Status`
-  with code `OUT_OF_RANGE` and no `reason()`, never a `RociaDbError::Decode`;
-  the missing `reason` is what tells it apart from the server's own
-  `OUT_OF_RANGE` (reason `out_of_range`, an offset past the end of a file). On a
+  with code `OUT_OF_RANGE` and no `reason()`, never a `RociaDbError::Decode`,
+  unlike the server's `OUT_OF_RANGE` for an offset past the end of a file
+  (reason `out_of_range`). A request over the server's own size limit is
+  refused the same reason-less way, by the server's tonic, and raising
+  `max_decoding_message_size` does nothing for it: the call tells the two
+  apart, a large write or query filter being the request and a large read the
+  response. On a
   download the refused message is a chunk, so the error comes from the stream,
   not from the call that opens it. `batch_get_documents` and `docs/documents.md`
   now name the code too, and `RociaDbError::reason()` and
@@ -77,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already stored under that `file_id` is unchanged. The guide's variant table no
   longer says every `Config` error comes before a connection: a missing `AUTH_*`
   value or a zero `request_timeout` is reported after `build()` has connected.
+  Nor do `RociaDbError::Config`, `RociaDbError::Connection` and
+  `RociaDbBuilder::build`.
 - **The server tries a conflicting document write five times in all, not five
   more times, now documented.** The docs and the 2.1.0 notes promised
   `put_document`, `batch_put_documents` and `delete_document` five internal
@@ -95,8 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `delete_node` removes the node's edges in the same atomic write.
   `NeighborEntry` and the guide also no longer put a `None` `node_json` down to
   a server "older than the cascade of `delete_node`": no rocia-db release
-  deletes a node without its edges, so an orphan edge exists only in a store
-  altered outside the API.
+  deletes a node without its edges. An orphan edge comes from a store altered
+  outside the API, or from a rolling upgrade on the `tikv` backend, where an
+  `add_edge` served by a rocia-db 1.0 instance, which does not lock its
+  endpoint nodes, can commit an edge to the node a `delete_node` removes at the
+  same moment.
 - **`get_edge` called itself the only read that returns an edge's properties.**
   Against rocia-db 1.1.0 or later, `neighbor_entries_out` and
   `neighbor_entries_in` with `NeighborOptions::with_include_edges` return them

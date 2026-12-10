@@ -389,7 +389,7 @@ writes documents without index entries, and once the index has been filled
 nothing refuses a comparison over them: during a rolling upgrade, as soon as
 one 1.1 instance has filled it while others still run 1.0, and after a
 downgrade to 1.0 and back. A comparison on any field but `id` then succeeds
-and leaves out every document whose current value a 1.0 instance wrote — an
+and can leave out any document whose current value a 1.0 instance wrote — an
 `Eq`, `In` or `Contains` filter beside it does not help, the comparison still
 being answered from the index — until the server's operator reruns its range
 index rebuild (`POST /admin/index/rebuild`) once the last 1.0 instance has

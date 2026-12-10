@@ -169,10 +169,16 @@ which is what a
 [`request_timeout`](transport.md#request-timeout) expiring looks like, and
 `OUT_OF_RANGE` for a response message over the client's
 `max_decoding_message_size` (4 MiB unless the builder raised it), which tonic
-refuses as it arrives. The server's own `OUT_OF_RANGE` — an offset past the
-end of a file — carries `out_of_range`, so `reason()` is what tells the two
-apart. Anything branching on `reason()` has to handle `None`, which is the
-second reason to prefer `code()` for control flow.
+refuses as it arrives. The server's `OUT_OF_RANGE` for an offset past the end
+of a file carries `out_of_range`, but a missing `reason()` alone does not say
+the client refused the message: the server's tonic refuses a *request* over
+its own size limit (derived from `limits.max_doc_bytes` and
+`limits.max_batch_bytes`) the same way, with no `reason()` and the same
+"decoded message length too large" message. A large write or query filter
+points at the request, which only a smaller request fixes; a large read points
+at the response, which `max_decoding_message_size` fixes. Anything branching on
+`reason()` has to handle `None`, which is the second reason to prefer `code()`
+for control flow.
 
 ## Predicates
 

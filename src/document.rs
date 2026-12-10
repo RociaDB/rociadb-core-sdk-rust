@@ -227,7 +227,7 @@ impl DocumentWriteOptions {
 /// filled nothing refuses a comparison over them: during a rolling upgrade,
 /// as soon as one 1.1 instance has filled it while others still run 1.0, and
 /// after a downgrade to 1.0 and back. A comparison on any field but `id`
-/// then succeeds and leaves out every document whose current value a 1.0
+/// then succeeds and can leave out any document whose current value a 1.0
 /// instance wrote — with or without another filter beside it — until the
 /// server's operator reruns its range index rebuild
 /// (`POST /admin/index/rebuild`) once the last 1.0 instance has stopped. It

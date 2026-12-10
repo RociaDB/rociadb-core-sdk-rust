@@ -45,6 +45,25 @@ const BUCKET: &str = "assets";
 /// refreshing.
 const INSIDE_THE_REFRESH_MARGIN_SECS: u64 = 4;
 
+/// Make the server accept only tokens the IdP has not issued yet — the next
+/// few, whichever task mints them — and return how many it had issued. A test
+/// that pinned one token number would fail whenever the background refresh
+/// fitted a tick in first, which is the scheduler, not the SDK; with this, a
+/// call that goes out at all goes out with a token issued after this point.
+fn accept_only_tokens_issued_from_now(server: &FakeServer, idp: &MockIdp) -> usize {
+    let issued = idp.issued_tokens().len();
+    server.accept_only_tokens((issued + 1..=issued + 4).map(|n| format!("token-{n}")));
+    issued
+}
+
+/// The number of the mock IdP's token a recorded call carried.
+fn token_number(authorization: Option<&str>) -> usize {
+    authorization
+        .and_then(|header| header.strip_prefix("Bearer token-"))
+        .and_then(|number| number.parse().ok())
+        .expect("the call must carry one of the mock IdP's bearer tokens")
+}
+
 /// Poll the server with cheap reads until the bearer header it records is no
 /// longer `previous`, and return the header that replaced it.
 ///
@@ -505,7 +524,7 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_chunked_opens_th
     let server = FakeServer::start().await;
     let client = server.authenticated_client(&idp).await;
     assert_eq!(idp.requests(), 1, "build() issued token-1");
-    server.accept_only_tokens(["token-2"]);
+    let issued = accept_only_tokens_issued_from_now(&server, &idp);
     let bytes = payload(2048);
 
     client
@@ -525,10 +544,9 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_chunked_opens_th
         idp.requests()
     );
     let upload = server.only_call("Upload");
-    assert_eq!(
-        upload.authorization.as_deref(),
-        Some("Bearer token-2"),
-        "the one and only attempt must already carry the refreshed token"
+    assert!(
+        token_number(upload.authorization.as_deref()) > issued,
+        "the one and only attempt must already carry a refreshed token"
     );
     assert_eq!(
         server
@@ -544,7 +562,7 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_stream_opens_the
     let idp = MockIdp::start_with_expires_in(INSIDE_THE_REFRESH_MARGIN_SECS).await;
     let server = FakeServer::start().await;
     let client = server.authenticated_client(&idp).await;
-    server.accept_only_tokens(["token-2"]);
+    let issued = accept_only_tokens_issued_from_now(&server, &idp);
     let bytes = payload(512);
 
     client
@@ -567,9 +585,9 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_stream_opens_the
         "the nearly expired token must have been refreshed, got {} requests",
         idp.requests()
     );
-    assert_eq!(
-        server.only_call("Upload").authorization.as_deref(),
-        Some("Bearer token-2")
+    assert!(
+        token_number(server.only_call("Upload").authorization.as_deref()) > issued,
+        "the one and only attempt must already carry a refreshed token"
     );
 }
 
@@ -592,15 +610,12 @@ async fn a_nearly_expired_token_is_refreshed_before_a_download_opens() {
         )
         .await
         .expect("seeding must succeed");
-    // The seeding upload's own pre-flight refresh already minted token-2, so
-    // the download's pre-flight is the one that mints token-3.
-    let issued_before = idp.requests();
     assert_eq!(
         idp.issued_tokens().first().map(String::as_str),
         Some("token-1"),
         "build()'s token is always the first issued"
     );
-    server.accept_only_tokens(["token-3"]);
+    let issued = accept_only_tokens_issued_from_now(&server, &idp);
     server.clear_calls();
 
     assert_eq!(
@@ -612,15 +627,12 @@ async fn a_nearly_expired_token_is_refreshed_before_a_download_opens() {
     );
 
     assert!(
-        idp.requests() > issued_before,
-        "the download's pre-flight must have refreshed, got {} requests against {issued_before} \
-         before it",
-        idp.requests()
+        idp.issued_tokens().len() > issued,
+        "the download's pre-flight must have refreshed"
     );
     let download = server.only_call("Download");
-    assert_eq!(
-        download.authorization.as_deref(),
-        Some("Bearer token-3"),
+    assert!(
+        token_number(download.authorization.as_deref()) > issued,
         "the refresh must have happened before the call, so no replay was needed"
     );
 }
@@ -641,10 +653,7 @@ async fn a_nearly_expired_token_is_refreshed_before_a_range_download_opens() {
         )
         .await
         .expect("seeding must succeed");
-    // As for the whole download: the seeding upload's pre-flight minted
-    // token-2, so the range's own pre-flight is the one that mints token-3.
-    let issued_before = idp.requests();
-    server.accept_only_tokens(["token-3"]);
+    let issued = accept_only_tokens_issued_from_now(&server, &idp);
     server.clear_calls();
 
     let mut stream = client
@@ -663,15 +672,12 @@ async fn a_nearly_expired_token_is_refreshed_before_a_range_download_opens() {
     assert_eq!(received, bytes[1000..]);
 
     assert!(
-        idp.requests() > issued_before,
-        "the range's pre-flight must have refreshed, got {} requests against {issued_before} \
-         before it",
-        idp.requests()
+        idp.issued_tokens().len() > issued,
+        "the range's pre-flight must have refreshed"
     );
     let download = server.only_call("Download");
-    assert_eq!(
-        download.authorization.as_deref(),
-        Some("Bearer token-3"),
+    assert!(
+        token_number(download.authorization.as_deref()) > issued,
         "the refresh must have happened before the call, so no replay was needed"
     );
     assert_eq!(download.field("offset"), &json!(1000));

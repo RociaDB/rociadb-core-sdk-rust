@@ -109,18 +109,21 @@ pub enum RociaDbError {
     },
 
     /// The client is misconfigured, detected by
-    /// [`crate::RociaDbBuilder`] *before* any connection is attempted: a
-    /// missing host, a host URL carrying a path, query string or fragment, a
+    /// [`crate::RociaDbBuilder`]: a missing host, a host URL carrying a path, query string or fragment, a
     /// missing `AUTH_TOKEN_URL` / `AUTH_CLIENT_ID` / `AUTH_CLIENT_SECRET`, a
     /// zero [`connect_timeout`](crate::RociaDbBuilder::connect_timeout),
     /// [`request_timeout`](crate::RociaDbBuilder::request_timeout) or
     /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a
     /// [`ClientTlsConfig`](crate::ClientTlsConfig) the endpoint rejects.
     ///
-    /// Nothing has been sent anywhere when this is returned, and retrying
-    /// the same `build()` will fail identically: the fix is always to change
-    /// the configuration. Contrast [`RociaDbError::Connection`], which means
-    /// the configuration was usable and the *dial* failed.
+    /// Most of these are caught before anything is dialed, but not all:
+    /// [`build`](crate::RociaDbBuilder::build) connects *before* it reads the
+    /// `AUTH_*` environment variables and checks `request_timeout`, so those
+    /// two are reported after a connection was opened and dropped. No RPC and
+    /// no token request has been sent when this is returned, and retrying the
+    /// same `build()` will fail identically: the fix is always to change the
+    /// configuration. Contrast [`RociaDbError::Connection`], which means the
+    /// configuration was usable and the *dial* failed.
     ///
     /// As with [`RociaDbError::Connection`], [`Display`](std::fmt::Display)
     /// folds in the underlying cause when one is present (a `http::Uri`
@@ -143,8 +146,10 @@ pub enum RociaDbError {
     ///
     /// This is a genuine transport failure against a configuration that was
     /// itself accepted — a configuration mistake is
-    /// [`RociaDbError::Config`] instead, and is reported without any dial
-    /// being attempted.
+    /// [`RociaDbError::Config`] instead, and is reported before any dial —
+    /// except a missing `AUTH_*` value and a zero `request_timeout`, which
+    /// [`build`](crate::RociaDbBuilder::build) checks only once it has
+    /// connected.
     ///
     /// **Only the initial dial produces this variant.** It comes from
     /// [`RociaDbBuilder::build`](crate::RociaDbBuilder::build) and from setting

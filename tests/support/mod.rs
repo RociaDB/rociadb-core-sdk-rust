@@ -42,11 +42,15 @@
 //!   the server's own fingerprint, the first 16 bytes of the SHA-256 of the
 //!   stored JSON in lowercase hex, so equal content has an equal version.
 //!   `if_version` and `if_absent` — on `PutDoc`, `PutNode` and each
-//!   `BatchPutDoc` document — are judged after the replay check, with the
-//!   server's codes and reasons: `FAILED_PRECONDITION` / `version_mismatch`
-//!   for a version that is no longer stored, a deleted document's included,
-//!   `ALREADY_EXISTS` for a taken id, and `INVALID_ARGUMENT` for an empty
-//!   version or an `if_absent` of `false`; a refusal keeps no marker. A
+//!   `BatchPutDoc` document — are judged with the server's codes and
+//!   reasons: `FAILED_PRECONDITION` / `version_mismatch` for a version that
+//!   is no longer stored, a deleted document's included, and
+//!   `ALREADY_EXISTS` for a taken id, both after the replay check as on the
+//!   server; and `INVALID_ARGUMENT` for an empty version, an `if_absent` of
+//!   `false` or an empty batch body, also after the replay check here, where
+//!   the server refuses them before it reserves the key — so a replay
+//!   carrying one under an applied key is absorbed here and refused there.
+//!   The SDK sends none of the three. A refusal keeps no marker. A
 //!   file's version is a twenty-digit counter, new on every committed upload
 //!   and shared by every file. A real server's generation only starts with
 //!   twenty digits, and a file still in its older storage layout reports
@@ -171,8 +175,9 @@
 //! - [`FakeServer::act_as_rocia_db_1_0`] answers as a rocia-db 1.0 server for
 //!   the rest of the test: the four RPCs 1.1.0 added are `UNIMPLEMENTED`, the
 //!   request fields it added are ignored, and no version comes back.
-//! - [`FakeServer::remove_node_leaving_its_edges`] leaves the orphan edges a
-//!   server without `DeleteNode`'s cascade could.
+//! - [`FakeServer::remove_node_leaving_its_edges`] leaves orphan edges
+//!   behind, as a store altered outside the API can hold, or a rocia-db 1.0
+//!   `AddEdge` racing a `DeleteNode` during a rolling upgrade can leave.
 //! - [`FakeServer::absorbed_replays`] counts the calls of a write RPC answered
 //!   as a replay without writing, which is how a test tells a replay the
 //!   server absorbed from a write applied twice.
@@ -399,7 +404,9 @@ struct State {
     edges: BTreeMap<(String, String), BTreeMap<String, StoredEdge>>,
     /// `(tenant, bucket) -> file_id -> file`.
     files: BTreeMap<(String, String), BTreeMap<String, StoredFile>>,
-    /// Registered by every write, like the real server's tenant registry.
+    /// Registered by every write that lands, like the real server's tenant
+    /// registry — except a file `Delete` that finds no file, as on rocia-db
+    /// 1.1.0.
     tenants: BTreeSet<String>,
     /// Idempotency markers for the writes that have actually landed, so a
     /// sequential replay of one is absorbed instead of applied twice.
@@ -619,7 +626,9 @@ impl FakeServer {
     /// How many calls of one write RPC the server answered `Ok` as a replay
     /// of a write already applied under the same `(request_id, operation,
     /// target)`, writing nothing. Every recorded call of a write RPC is
-    /// refused, absorbed or written, so with [`FakeServer::call_count`] this
+    /// refused (writing nothing), absorbed or written — a `PutDoc` answered by
+    /// [`FakeServer::land_next_then_fail`] counts as written — so with
+    /// [`FakeServer::call_count`] this
     /// tells a replay the server absorbed from a write it applied twice —
     /// which an identical payload written again would leave invisible in the
     /// store.
@@ -636,10 +645,12 @@ impl FakeServer {
             .collect()
     }
 
-    /// Forget every recorded call, so a later assertion counts only what
-    /// happened after this point.
+    /// Forget every recorded call and every absorbed replay counted so far,
+    /// so a later assertion counts only what happened after this point.
     pub fn clear_calls(&self) {
-        self.lock().calls.clear();
+        let mut state = self.lock();
+        state.calls.clear();
+        state.absorbed_replays.clear();
     }
 
     /// Fail the next `times` calls of `rpc` with `code`, carrying the
@@ -775,11 +786,13 @@ impl FakeServer {
     }
 
     /// Remove a node and leave its edges in place: what remains are orphan
-    /// edges, whose neighbor rocia-db 1.1.0 lists without a node payload. No
-    /// rocia-db call produces this state — `AddEdge` refuses a missing
-    /// endpoint and `DeleteNode` takes the node's edges with it — so it stands
-    /// for a store altered outside the API, the one case in which a client
-    /// meets that `None`.
+    /// edges, whose neighbor rocia-db 1.1.0 lists without a node payload.
+    /// Once every instance runs rocia-db 1.1.0 no call produces this state —
+    /// `AddEdge` refuses a missing endpoint and, on TiKV, locks both, and
+    /// `DeleteNode` takes the node's edges with it — so it stands for the two
+    /// ways an orphan does arise: a store altered outside the API, and a
+    /// rocia-db 1.0 `AddEdge`, which locks nothing, racing a `DeleteNode`
+    /// during a rolling upgrade.
     pub fn remove_node_leaving_its_edges(&self, tenant: &str, graph: &str, node_id: &str) {
         if let Some(nodes) = self
             .lock()
@@ -1030,8 +1043,10 @@ impl<'a> From<&'a pb::put_node_request::Condition> for WriteCondition<'a> {
 
 /// Judge a write condition against what is stored, as the server does — after
 /// the replay check, so a replay of a write that landed is absorbed whatever
-/// its condition says by now. An `Err` means nothing may be written, and no
-/// idempotency marker either.
+/// its condition says by now. The two `INVALID_ARGUMENT` arms are judged here
+/// too, where the server judges them before the replay check (see the module
+/// documentation). An `Err` means nothing may be written, and no idempotency
+/// marker either.
 fn judge_condition(
     condition: Option<WriteCondition<'_>>,
     stored: Option<&Vec<u8>>,
@@ -1158,7 +1173,8 @@ impl State {
         }
     }
 
-    /// Register a tenant, the way every write on the real server does.
+    /// Register a tenant, the way a write that lands on the real server does
+    /// (see the file `Delete` handler for the one exception).
     fn register(&mut self, tenant_id: &str) {
         self.tenants.insert(tenant_id.to_string());
     }
@@ -2381,10 +2397,7 @@ impl FileService for FakeService {
         // `request` here closes the receive side, which is exactly what the
         // client then observes.
         if let Some(code) = self.lock().upload_reject_before_reading.take() {
-            return Err(Status::new(
-                code,
-                "upload rejected before reading the stream",
-            ));
+            return Err(status(code, "upload rejected before reading the stream"));
         }
         let mut stream = request.into_inner();
         let mut head: Option<pb::UploadRequest> = None;
@@ -2584,7 +2597,7 @@ impl FileService for FakeService {
         };
         if let Some((deliver, code, _)) = failure {
             chunks.truncate(deliver);
-            chunks.push(Err(Status::new(
+            chunks.push(Err(status(
                 code,
                 format!("download failed after {deliver} chunks"),
             )));
