@@ -578,6 +578,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn retry_never_replays_a_version_mismatch_even_with_unavailable_on() {
+        // FAILED_PRECONDITION / version_mismatch fails the same way however
+        // often it is replayed: the caller must read again first. Opting in to
+        // UNAVAILABLE must not widen the policy to it either.
+        fn version_mismatch() -> RociaDbError {
+            let mut status =
+                Status::failed_precondition("if_version does not match the stored version");
+            status.metadata_mut().insert(
+                "reason",
+                "version_mismatch".parse().expect("an ASCII reason"),
+            );
+            RociaDbError::Status {
+                operation: "failed to upsert document",
+                status,
+            }
+        }
+        let client = lazy_test_client();
+        for policy in [
+            RetryPolicy::new().with_max_attempts(5),
+            RetryPolicy::new()
+                .with_max_attempts(5)
+                .with_retry_unavailable(true),
+        ] {
+            let calls = Cell::new(0u32);
+            let error = client
+                .retry(&policy, || {
+                    calls.set(calls.get() + 1);
+                    async { Err::<(), _>(version_mismatch()) }
+                })
+                .await
+                .expect_err("a version mismatch must be returned as-is");
+            assert_eq!(
+                calls.get(),
+                1,
+                "a version mismatch must never be retried, under {policy:?}"
+            );
+            assert!(error.is_version_mismatch(), "got: {error}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unavailable_is_retried_only_when_the_policy_opts_in() {
         let client = lazy_test_client();
 

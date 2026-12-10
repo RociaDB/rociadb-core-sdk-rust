@@ -86,11 +86,12 @@ attempt comes back `UNAUTHENTICATED`, the refreshed retry gets a fresh
 deadline of its own, so a single call can take up to twice this long. The
 same is true of each attempt made by `RociaDbClient::retry`.
 
-**File transfers are deliberately not covered** — neither the two streaming
-RPCs (`upload_file_stream`, `download_file_stream`) nor the `upload_file`,
-`upload_file_chunked`, `download_file`, `download_file_verified` and
-`download_file_verified_to` helpers built on them (the `stat_file` call inside
-the last two is a unary RPC and is covered). How long a stream takes is a
+**File transfers are deliberately not covered** — neither the calls that open
+the two streaming RPCs directly (`upload_file_stream`, `download_file_stream`,
+`download_file_range`) nor the `upload_file`, `upload_file_chunked`,
+`download_file`, `download_file_verified` and `download_file_verified_to`
+helpers built on them (the `stat_file` call inside the last two is a unary RPC
+and is covered). How long a stream takes is a
 property of its own data rate, not of the SDK, and a deadline meant for a
 single round trip would abort a perfectly healthy multi-gigabyte transfer.
 Bound those with a `tokio::time::timeout` of your own.

@@ -221,6 +221,19 @@ impl DocumentWriteOptions {
 /// filter, whose candidates the comparison then narrows. A fresh install
 /// waits for nothing.
 ///
+/// **That refusal is not the only time the index is incomplete, and the
+/// other times are silent.** A release without the range index — rocia-db
+/// 1.0 — writes documents without index entries, and once the index has been
+/// filled nothing refuses a comparison over them: during a rolling upgrade,
+/// as soon as one 1.1 instance has filled it while others still run 1.0, and
+/// after a downgrade to 1.0 and back. A comparison on any field but `id`
+/// then succeeds and can leave out any document whose current value a 1.0
+/// instance wrote after the fill had passed it — with or without another
+/// filter beside it — until the
+/// server's operator reruns its range index rebuild
+/// (`POST /admin/index/rebuild`) once the last 1.0 instance has stopped. It
+/// never returns a document that does not match.
+///
 /// The comparisons need **rocia-db 1.1.0** or later: an older server does not
 /// know them and refuses the query with `INVALID_ARGUMENT`.
 #[non_exhaustive]
@@ -375,8 +388,11 @@ pub struct DocumentInput {
     /// Id of the document within `collection`.
     pub id: String,
     /// The document's complete body, which replaces whatever is stored, as
-    /// with [`RociaDbClient::put_document`]. The server requires a JSON
-    /// object.
+    /// with [`RociaDbClient::put_document`]. Any JSON value is accepted — an
+    /// object, an array or a scalar — but the server indexes the top-level
+    /// fields of an object only, so a document that is not an object is
+    /// matched by no [`RociaDbClient::search_documents`] or
+    /// [`RociaDbClient::query_documents`] filter on a field of its body.
     pub value: Value,
     /// Condition this document is written under, judged document by
     /// document; one refusal refuses the whole batch. `None` replaces
@@ -855,9 +871,13 @@ impl RociaDbClient {
     /// document in between. It fingerprints the stored content, so two
     /// documents with the same content have the same version; compare it for
     /// equality only. It is `None` from a server older than rocia-db 1.1.0,
-    /// which does not report one — and ignores write conditions. Same call,
-    /// same errors as [`get_document`](Self::get_document): an unknown
-    /// `document_id` is `NOT_FOUND`.
+    /// which does not report one — and ignores write conditions. Either way
+    /// it describes the instance that answered the read: during a rolling
+    /// upgrade, a version read from a 1.1 instance does not stop the write
+    /// that follows from reaching an older one, which writes anyway; see
+    /// [`WriteCondition`]. Same call, same errors as
+    /// [`get_document`](Self::get_document): an unknown `document_id` is
+    /// `NOT_FOUND`.
     ///
     /// The listings report no version: read the document to rewrite through
     /// this method.
@@ -929,10 +949,14 @@ impl RociaDbClient {
     /// [`RociaDbError::Decode`], naming its position among the documents found.
     ///
     /// **The response holds every document found**, so it can reach a hundred
-    /// times the size of one document: past 4 MiB, raise
-    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size).
-    /// On the server's TiKV backend, a batch whose documents add up to more
-    /// than 4 MiB can fail with `INTERNAL`.
+    /// times the size of one document. A response over the client's
+    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size)
+    /// (4 MiB unless the builder set it) fails the whole call with a
+    /// [`RociaDbError::Status`] of code `OUT_OF_RANGE` and no
+    /// [`reason`](RociaDbError::reason), and none of the documents is
+    /// returned: ask for fewer per call, or raise the ceiling. On the server's
+    /// TiKV backend, a batch whose documents add up to more than 4 MiB can
+    /// fail with `INTERNAL`.
     ///
     /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and
     /// answers `UNIMPLEMENTED`.
@@ -992,7 +1016,11 @@ impl RociaDbClient {
     /// `limits.max_batch_docs` documents (100 by default), each body at most
     /// `limits.max_doc_bytes`, all of them together at most
     /// `limits.max_batch_bytes` (8 MiB by default), and no document named
-    /// twice. The storage quota is judged on the batch as a whole. On the TiKV
+    /// twice — except a request larger than the server decodes at all, which
+    /// its tonic refuses before the handler with an `OUT_OF_RANGE` that has no
+    /// [`reason`](RociaDbError::reason) (see
+    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size)).
+    /// The storage quota is judged on the batch as a whole. On the TiKV
     /// backend, a batch over 4 MiB can fail with `INTERNAL`.
     ///
     /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and
@@ -1426,6 +1454,27 @@ mod tests {
     }
 
     #[test]
+    fn batch_put_sends_a_body_that_is_not_an_object_as_is() {
+        // The server takes any JSON value as a document body and indexes an
+        // object's fields only; the client must not narrow what it accepts.
+        let bodies = [json!([1, 2]), json!("text"), json!(42)];
+        let request = build_batch_put_doc_request(
+            "tenant-1",
+            bodies
+                .iter()
+                .enumerate()
+                .map(|(index, body)| DocumentInput::new("a", index.to_string(), body.clone()))
+                .collect(),
+            None,
+        )
+        .expect("a body that is not an object is not refused client-side");
+        assert_eq!(request.docs.len(), bodies.len());
+        for (item, body) in request.docs.iter().zip(&bodies) {
+            assert_eq!(item.json, serde_json::to_vec(body).expect("encode"));
+        }
+    }
+
+    #[test]
     fn the_last_condition_setter_wins() {
         assert_eq!(
             DocumentWriteOptions::new()
@@ -1800,6 +1849,53 @@ mod tests {
             error.to_string().contains("item 1"),
             "the error must name the zero-based index of the item that failed, got: {error}"
         );
+    }
+
+    #[test]
+    fn decode_document_batch_names_the_failing_documents_position() {
+        // The position counts the documents *found*, as `batch_get_documents`
+        // documents it: with the first document asked for missing, the second
+        // one found is still `documents[1]`. `decode_context` is what the method
+        // applies, so this is the error a caller gets.
+        use super::decode_document_batch;
+        use crate::error::JsonResultExt;
+        use crate::pb::upstream::v1::{BatchDocument, BatchGetDocResponse, DocRef};
+
+        #[derive(Debug, serde::Deserialize)]
+        struct User {
+            #[allow(dead_code)]
+            name: String,
+        }
+        let found = |id: &str, value: serde_json::Value| BatchDocument {
+            collection: "users".to_string(),
+            id: id.to_string(),
+            json: serde_json::to_vec(&value).expect("encode must succeed"),
+            version: "v1".to_string(),
+        };
+        let response = BatchGetDocResponse {
+            documents: vec![
+                found("u1", json!({"name": "ada"})),
+                found("u2", json!({"name": 42})),
+                found("u3", json!({"name": "grace"})),
+            ],
+            missing: vec![DocRef {
+                collection: "users".to_string(),
+                id: "u0".to_string(),
+            }],
+        };
+        let error = decode_document_batch::<User>(response)
+            .decode_context("batch documents")
+            .expect_err("a document that is not a User must fail the whole batch");
+        match &error {
+            RociaDbError::Decode { context, source } => {
+                assert_eq!(*context, "batch documents");
+                assert!(
+                    source.to_string().starts_with("documents[1]: "),
+                    "the error must name the position among the documents found, got: {source}"
+                );
+            }
+            other => panic!("expected RociaDbError::Decode, got: {other:?}"),
+        }
     }
 
     #[test]

@@ -21,7 +21,10 @@ RPC it does not have with `UNIMPLEMENTED` and a comparison operator it does not
 know with `INVALID_ARGUMENT`, ignores every new setting on an RPC it does have
 without an error, and returns no version — the guides on
 [documents](docs/documents.md), [graph](docs/graph.md) and
-[files](docs/files.md) say which. A 1.1.0 release candidate has only
+[files](docs/files.md) say which. Each answer describes the instance that
+gave it: during a rolling upgrade, one call can reach a 1.1.0 instance and the
+next an older one, so a version one call returned does not mean that the next
+honours a condition or a range. A 1.1.0 release candidate has only
 part of the contract. A server older than 1.0.0 also leaves out what 1.0.0
 added — document ids on listings, and caller-supplied file dates.
 

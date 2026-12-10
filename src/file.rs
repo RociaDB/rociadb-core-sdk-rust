@@ -225,33 +225,46 @@ pub struct FileMetadata {
     /// nothing promises one on read, and a stored value that is not a 32-byte
     /// digest simply cannot match anything a verified download computes.
     pub checksum: Vec<u8>,
-    /// When this `file_id` was **first** uploaded, as the server formatted it
-    /// — or the date its uploader supplied instead.
+    /// When the **published version** of this `file_id` was committed, as
+    /// the server formatted it — or the date its uploader supplied instead.
     ///
-    /// Unchanged by a replacement: re-uploading an existing `file_id` moves
-    /// [`updated_at`](Self::updated_at) and leaves this alone. The exception is
-    /// an upload that set its own dates with
+    /// **Not the date of the first upload.** The server stamps every upload
+    /// that brings no dates of its own with its commit time, in this field and
+    /// in [`updated_at`](Self::updated_at) alike, a replacement included: it
+    /// does not carry the replaced version's `created_at` over. The exception
+    /// is an upload that set its own dates with
     /// [`FileUploadOptions::with_timestamps`] (a restore, typically): the
     /// server stores those two strings as written, so both fields then say
-    /// what the uploader said, not when the bytes arrived.
+    /// what the uploader said, not when the bytes arrived. A caller who needs
+    /// the first upload's date has to keep it, or pass it back with
+    /// `with_timestamps` on every replacement.
     pub created_at: FileTimestamp,
-    /// When this `file_id` was **most recently** uploaded, as the server
-    /// formatted it — or the date its uploader supplied instead, as for
-    /// [`created_at`](Self::created_at). Equal to `created_at` until the file
-    /// is replaced, for a file whose dates the server stamped.
+    /// When the published version of this `file_id` was committed, as the
+    /// server formatted it — or the date its uploader supplied instead, as
+    /// for [`created_at`](Self::created_at). Equal to `created_at` for every
+    /// file whose dates the server stamped, replaced or not: neither date
+    /// tells whether a file was replaced, which comparing
+    /// [`version`](Self::version) across two reads does.
     pub updated_at: FileTimestamp,
     /// The **published version** of the file: the value to pass back, with
     /// [`DownloadRange::with_if_version`], so that a later
     /// [`RociaDbClient::download_file_range`] gets this version and no other,
     /// or nothing. `None` from a server older than rocia-db 1.1.0, which does
-    /// not report one — nor honour a range.
+    /// not report one — nor honour a range. Either way it describes the
+    /// instance that answered: during a rolling upgrade, a `Some` from one
+    /// instance does not stop a later download from reaching an older one,
+    /// which ignores the range (see [`RociaDbClient::download_file_range`]),
+    /// and one file read twice can come back once with a version and once
+    /// without.
     ///
     /// **Every committed upload changes it, identical bytes included**: unlike a
     /// document's version, it does not mean "same content" but "same upload",
     /// which is what resuming a download needs. It is opaque — compare it for
-    /// equality only, and do not read anything into its form. A file stored
-    /// before the server tracked versions reports a fixed value
-    /// (`"legacy"`) that no later upload can carry.
+    /// equality only, and do not read anything into its form. A file whose
+    /// last upload predates the server's upload generations (rocia-db
+    /// 1.0.0-rc.17) reports a fixed value, `"legacy"`, that no later upload
+    /// can carry; a file uploaded by rocia-db 1.0.0 already has a version of
+    /// its own, which a 1.1.0 server reports.
     pub version: Option<String>,
 }
 
@@ -1789,7 +1802,8 @@ impl RociaDbClient {
     }
 
     /// Return metadata for one stored file: its size, its recorded MIME type
-    /// and checksum, and when it was first and last written.
+    /// and checksum, its published version, and when that version was
+    /// committed (or the dates its uploader supplied).
     ///
     /// Reads the **published** version, so an upload still in flight is
     /// `NOT_FOUND` here until its stream has been received and validated in

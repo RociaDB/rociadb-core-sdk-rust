@@ -52,9 +52,17 @@ const NEIGHBOR_PAGE_SIZE: u32 = 50;
 /// is the crate's own, with exactly the fields, derives and trait
 /// implementations the generated one had in 2.0.0 — the same `serde` shape
 /// and the same protobuf encoding included — and it keeps them for the whole
-/// 2.x line. The payloads the contract added are read with
-/// [`RociaDbClient::neighbor_entries_out`] and
+/// 2.x line, `prost::Message` on the terms below. The payloads the contract
+/// added are read with [`RociaDbClient::neighbor_entries_out`] and
 /// [`RociaDbClient::neighbor_entries_in`], which return a [`NeighborEntry`].
+///
+/// The encoding comes from an implementation of `prost::Message`, which also
+/// writes this type's `Default` and `Debug`, and that trait is `prost`'s: a
+/// foreign item on the terms of the crate's [stability](crate#stability)
+/// section. Calling `encode_to_vec` or `decode` on a `Neighbor` takes a
+/// direct dependency on the `prost` release line this crate uses, 0.14; a
+/// move to another line would take the implementation with it, and the
+/// encoded bytes would stay the same.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message, serde::Serialize, serde::Deserialize)]
 pub struct Neighbor {
     /// Id of the neighboring node: the edge's `to` for an outgoing read, its
@@ -123,11 +131,22 @@ impl NeighborOptions {
 /// One of three things, which this type cannot tell apart:
 ///
 /// - the read did not ask for it ([`NeighborOptions`]);
-/// - the server predates rocia-db 1.1.0, which ignores the options and
-///   answers with ids alone;
-/// - for `node_json`, the edge is an orphan: its node is gone, deleted by a
-///   server older than the cascade of [`RociaDbClient::delete_node`]. The
-///   neighbor is still listed, with no node, rather than failing the page.
+/// - the server instance that answered predates rocia-db 1.1.0, which
+///   ignores the options and answers with ids alone — during a rolling
+///   upgrade, one page of a listing can carry payloads and the next none;
+/// - the record is missing from the store — for `node_json`, the edge is an
+///   orphan whose node is gone. The server still lists the neighbor, with no
+///   payload, rather than failing the page. Once every instance runs
+///   rocia-db 1.1.0, its API leaves no orphan behind:
+///   [`RociaDbClient::add_edge`] refuses an edge to a missing node, and
+///   [`RociaDbClient::delete_node`], the only call that removes a node, takes
+///   the node's edges with it in the same atomic write, so a neighbor deleted
+///   through the API is not listed at all. An orphan comes from one of two
+///   places: a time when rocia-db 1.0 and 1.1 instances serve the same `tikv`
+///   keyspace — a rolling upgrade, or a rolling return to 1.0 — during which
+///   an `add_edge` served by a 1.0 instance, which does not lock its endpoint
+///   nodes, can commit an edge to the node a `delete_node` removes at the same
+///   moment; or a store altered outside the API.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborEntry {
@@ -945,8 +964,12 @@ impl RociaDbClient {
     /// node back through [`put_nodes`](Self::put_nodes) only if nobody wrote it
     /// in between. It fingerprints the stored content; compare it for equality
     /// only. It is `None` from a server older than rocia-db 1.1.0, which does
-    /// not report one — and ignores write conditions. Same call, same errors
-    /// as [`get_node`](Self::get_node): an unknown `node_id` is `NOT_FOUND`.
+    /// not report one — and ignores write conditions. Either way it describes
+    /// the instance that answered the read: during a rolling upgrade, a
+    /// version read from a 1.1 instance does not stop the write that follows
+    /// from reaching an older one, which writes anyway; see
+    /// [`WriteCondition`]. Same call, same errors as
+    /// [`get_node`](Self::get_node): an unknown `node_id` is `NOT_FOUND`.
     pub async fn get_node_versioned<T: DeserializeOwned>(
         &self,
         tenant_id: &str,
@@ -989,11 +1012,15 @@ impl RociaDbClient {
 
     /// Fetch one edge by id and decode its properties into `T`.
     ///
-    /// This is the only read that returns an edge's properties:
-    /// [`RociaDbClient::neighbors_out`] and
-    /// [`RociaDbClient::neighbors_in`] name the neighbor and the edge id
-    /// only, so the JSON carried on a relation — a weight, a status, a date
-    /// — has no other way back.
+    /// This reads one edge's properties — the JSON carried on a relation: a
+    /// weight, a status, a date — together with its endpoints and label.
+    /// [`RociaDbClient::neighbors_out`] and [`RociaDbClient::neighbors_in`]
+    /// name the neighbor and the edge id only; to read the properties of
+    /// every edge on a page of neighbors in the same call, use
+    /// [`RociaDbClient::neighbor_entries_out`] or
+    /// [`RociaDbClient::neighbor_entries_in`] with
+    /// [`NeighborOptions::with_include_edges`], against rocia-db 1.1.0 or
+    /// later.
     ///
     /// The server returns `NOT_FOUND` for an unknown `edge_id`, just as
     /// [`RociaDbClient::get_node`] does for a missing node. An edge id is
@@ -1272,14 +1299,20 @@ impl RociaDbClient {
     /// Delete one node, and with it every edge that touches it.
     ///
     /// **The edges go too**, in the same atomic write: outgoing, incoming and
-    /// self-loops, each with its adjacency entries on both sides. The server
-    /// refuses an edge to a node that does not exist (see
-    /// [`RociaDbClient::add_edge`]), so it leaves none behind either. Once
-    /// this returns, [`RociaDbClient::get_node`] answers `NOT_FOUND`,
-    /// [`RociaDbClient::list_nodes`] no longer names the node, and no
-    /// [`RociaDbClient::neighbors_out`] or [`RociaDbClient::neighbors_in`]
-    /// leads to it. A node written again later under the same `node_id`
-    /// starts with no edges.
+    /// self-loops, each with its adjacency entries on both sides. Once this
+    /// returns, [`RociaDbClient::get_node`] answers `NOT_FOUND` and
+    /// [`RociaDbClient::list_nodes`] no longer names the node. Once every
+    /// instance runs rocia-db 1.1.0, the server, which refuses an edge to a
+    /// node that does not exist (see [`RociaDbClient::add_edge`]), leaves no
+    /// edge behind either: no [`RociaDbClient::neighbors_out`] or
+    /// [`RociaDbClient::neighbors_in`] leads to the node, and a node written
+    /// again later under the same `node_id` starts with no edges. While
+    /// rocia-db 1.0 instances still serve the same `tikv` keyspace, though, an
+    /// `add_edge` served by one of them, which does not lock its endpoint
+    /// nodes, can commit an edge to this node even after this call has
+    /// returned. That edge stays: a neighbor read still leads to the deleted
+    /// node, with no payload (see [`NeighborEntry`]), and a node written again
+    /// under the same `node_id` starts with it.
     ///
     /// **The cost follows the node's degree**, not the size of the graph: the
     /// server removes three keys per edge, all in one transaction. A node

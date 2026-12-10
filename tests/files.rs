@@ -1214,8 +1214,11 @@ async fn stat_file_reports_timestamps_that_parse_into_the_instant_the_server_sta
     );
 }
 
+/// rocia-db stamps an upload that brings no dates with its commit time, in
+/// both fields, a replacement included: `created_at` is not the first
+/// upload's date.
 #[tokio::test]
-async fn a_replacement_upload_moves_updated_at_and_leaves_created_at_alone() {
+async fn a_replacement_upload_stamps_both_dates_with_its_own_commit_time() {
     let server = FakeServer::start().await;
     let client = server.client().await;
     let upload = |bytes: Vec<u8>| {
@@ -1250,37 +1253,33 @@ async fn a_replacement_upload_moves_updated_at_and_leaves_created_at_alone() {
         .expect("stat must succeed");
 
     assert_eq!(
-        second.created_at, first.created_at,
-        "created_at records the first upload of this file_id and must not move"
+        second.created_at, second.updated_at,
+        "a replacement the server dates stamps both fields with one commit time"
     );
     assert_ne!(
-        second.updated_at, first.updated_at,
-        "updated_at must record the replacement"
+        second.created_at, first.created_at,
+        "created_at is the replacement's commit time, not the first upload's"
     );
     assert_eq!(second.size_bytes, 256, "the metadata is the new file's");
 
-    let created = second
-        .created_at
+    let replaced = first
+        .updated_at
         .system_time()
         .expect("an RFC 3339 timestamp must parse");
-    let updated = second
+    let replacement = second
         .updated_at
         .system_time()
         .expect("an RFC 3339 timestamp must parse");
     assert!(
-        updated > created,
-        "the replacement must be the later instant, got {updated:?} after {created:?}"
-    );
-    assert!(
-        updated
-            .duration_since(created)
-            .expect("updated_at is the later instant")
+        replacement
+            .duration_since(replaced)
+            .expect("the replacement is the later instant")
             >= Duration::from_secs(1),
         "the harness advances its clock a second per write"
     );
     assert!(
-        second.updated_at.unix_nanos().expect("parses")
-            > second.created_at.unix_nanos().expect("parses"),
+        second.created_at.unix_nanos().expect("parses")
+            > first.created_at.unix_nanos().expect("parses"),
         "the numeric accessor must order the two the same way"
     );
 }
@@ -1450,7 +1449,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// A restore gives a file back the dates it had elsewhere: both travel on the
 /// first message, and `stat_file` returns them as written — on a replacement
-/// too, where the server would otherwise keep the first upload's `created_at`.
+/// too, where the server would otherwise stamp its commit time on both.
 #[tokio::test]
 async fn upload_timestamps_reach_the_wire_and_come_back_from_stat_as_written() {
     let server = FakeServer::start().await;
@@ -1610,6 +1609,64 @@ async fn stat_file_version_is_none_against_rocia_db_1_0() {
     assert_eq!(stat.version, None, "a 1.0 server sends no version");
 }
 
+/// `FileMetadata`'s equality covers `version`, which is what 2.1.0 changed:
+/// the same bytes uploaded twice under the same supplied dates (a restore run
+/// twice) compare unequal although every other field matches, and so does one
+/// unchanged file read from a 1.1 instance and then from one still on 1.0, as
+/// during a rolling upgrade. `checksum` and `size_bytes` are what say that the
+/// content is the same.
+#[tokio::test]
+async fn file_metadata_equality_covers_the_version() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    let bytes = payload(1000);
+    let mut stats = Vec::new();
+    for _ in 0..2 {
+        client
+            .upload_file(
+                TENANT,
+                BUCKET,
+                "restored-twice.bin",
+                bytes.clone(),
+                FileUploadOptions::new()
+                    .with_timestamps("2024-01-01T00:00:00Z", "2024-03-01T00:00:00Z"),
+            )
+            .await
+            .expect("the upload must succeed");
+        stats.push(
+            client
+                .stat_file(TENANT, BUCKET, "restored-twice.bin")
+                .await
+                .expect("stat must succeed"),
+        );
+    }
+    let (first, second) = (&stats[0], &stats[1]);
+    assert_eq!(first.size_bytes, second.size_bytes);
+    assert_eq!(first.content_type, second.content_type);
+    assert_eq!(first.checksum, second.checksum);
+    assert_eq!(first.created_at, second.created_at);
+    assert_eq!(first.updated_at, second.updated_at);
+    assert_ne!(first.version, second.version, "two uploads, two versions");
+    assert_ne!(
+        first, second,
+        "equality covers the version: the same bytes and dates uploaded twice differ"
+    );
+
+    // The same file, unchanged, read from an instance still on 1.0.
+    server.act_as_rocia_db_1_0();
+    let from_older = client
+        .stat_file(TENANT, BUCKET, "restored-twice.bin")
+        .await
+        .expect("stat must succeed");
+    assert_eq!(from_older.version, None, "a 1.0 instance sends no version");
+    assert_eq!(from_older.checksum, second.checksum);
+    assert_eq!(from_older.updated_at, second.updated_at);
+    assert_ne!(
+        &from_older, second,
+        "one file read from two server versions compares unequal"
+    );
+}
+
 /// Every byte of a download stream, or the status that ended it.
 async fn read_stream(
     mut stream: tonic::codec::Streaming<DownloadResponse>,
@@ -1735,6 +1792,72 @@ async fn offset_at_the_size_is_an_empty_stream_and_past_it_out_of_range() {
         )
         .await
         .expect_err("an offset past the end is refused when the call opens");
+    assert_eq!(error.code(), Some(Code::OutOfRange), "got: {error}");
+    assert_eq!(error.reason(), Some("out_of_range"));
+}
+
+/// `max_decoding_message_size` reaches the file client too, and on a download
+/// the message it refuses is a chunk: the stream opens, then fails with the
+/// `OUT_OF_RANGE` tonic raises, which carries no `reason` — unlike the server's
+/// own `OUT_OF_RANGE` for an offset past the end, which carries `out_of_range`.
+/// A range whose chunks fit is unaffected: the ceiling is per message, not per
+/// file.
+#[tokio::test]
+async fn a_chunk_over_the_decoding_limit_is_out_of_range_with_no_reason() {
+    let server = FakeServer::start().await;
+    let client = server.client().await;
+    // One 4 KiB chunk: the harness slices a download every 64 KiB + 7 bytes.
+    let bytes = seed_file(&client, "chunky.bin", 4096).await;
+    let small = server
+        .builder()
+        .max_decoding_message_size(1024)
+        .build_with_channel(server.channel())
+        .await
+        .expect("building the client must succeed");
+
+    let stream = small
+        .download_file_range(TENANT, BUCKET, "chunky.bin", DownloadRange::new())
+        .await
+        .expect("the ceiling applies to messages, so the stream still opens");
+    let status = read_stream(stream)
+        .await
+        .expect_err("a 4 KiB chunk outgrows a 1 KiB ceiling");
+    assert_eq!(status.code(), Code::OutOfRange, "got: {status}");
+    assert!(
+        status.metadata().get("reason").is_none(),
+        "tonic's refusal carries no reason, got: {status:?}"
+    );
+
+    let error = small
+        .download_file(TENANT, BUCKET, "chunky.bin")
+        .await
+        .expect_err("the whole-file helper meets the same chunk");
+    assert_eq!(error.code(), Some(Code::OutOfRange), "got: {error}");
+    assert_eq!(error.reason(), None, "got: {error}");
+
+    let tail = small
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "chunky.bin",
+            DownloadRange::new().with_offset(3584),
+        )
+        .await
+        .expect("the stream opens");
+    assert_eq!(
+        read_stream(tail).await.expect("512 bytes fit in 1 KiB"),
+        bytes[3584..]
+    );
+
+    let error = small
+        .download_file_range(
+            TENANT,
+            BUCKET,
+            "chunky.bin",
+            DownloadRange::new().with_offset(4097),
+        )
+        .await
+        .expect_err("an offset past the end is the server's refusal");
     assert_eq!(error.code(), Some(Code::OutOfRange), "got: {error}");
     assert_eq!(error.reason(), Some("out_of_range"));
 }

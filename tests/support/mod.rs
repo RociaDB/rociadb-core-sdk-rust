@@ -22,20 +22,77 @@
 //! never looks at the bytes, `created_at` / `updated_at` as RFC 3339 instants
 //! that a replacement upload moves forward unless the upload supplies its own
 //! (stored as written, and never parsed here), the `reason` trailing metadata
-//! the real server attaches to every error, `request_id` deduplication
-//! across all seven write RPCs, and `ShortestPath`: its waypoints, its three
-//! directions, its label filter, its hop limit (5 by default, at most 10, the
-//! real server's default ceiling), its tie-break among equally short paths,
-//! the `NOT_FOUND` that names the missing field, and its steps (rocia-db
-//! 1.1.0-rc.2): a walk of exactly one hop per step, each with its own label
-//! and direction, the same tie-break, and the rules that refuse steps
-//! alongside a label, waypoints, a smaller `max_hops` or past the ceiling,
-//! with the server's messages. Its search budget
+//! the real server attaches to every error its handlers raise here — a
+//! scripted failure gets only what [`reason_for`] derives from its code —,
+//! `request_id` deduplication across all nine write RPCs, and `ShortestPath`:
+//! its waypoints, its three directions, its label filter, its hop limit (5 by
+//! default, at most 10, the real server's default ceiling), its tie-break
+//! among equally short paths, the `NOT_FOUND` that names the missing field,
+//! and its steps (rocia-db 1.1.0-rc.2): a walk of exactly one hop per step,
+//! each with its own label and direction, the same tie-break, and the rules
+//! that refuse steps alongside a label, waypoints, a smaller `max_hops` or
+//! past the ceiling, with the server's messages. Its search budget
 //! (`limits.max_path_visited`) is not modelled, so `RESOURCE_EXHAUSTED` only
-//! comes from [`FakeServer::fail_next`], without a `reason`. It is not a
-//! RocksDB or a TiKV: no transactions, no indexes, no garbage collection, and
-//! nothing here proves anything about the real server's behaviour — only
-//! about the client's.
+//! comes from [`FakeServer::fail_next`], without a `reason`.
+//!
+//! The rest of what rocia-db 1.1.0 added is modelled the same way — what the
+//! SDK depends on, and no more:
+//!
+//! - **Versions and write conditions.** A document's or a node's version is
+//!   the server's own fingerprint, the first 16 bytes of the SHA-256 of the
+//!   stored JSON in lowercase hex, so equal content has an equal version.
+//!   `if_version` and `if_absent` — on `PutDoc`, `PutNode` and each
+//!   `BatchPutDoc` document — are judged with the server's codes and
+//!   reasons: `FAILED_PRECONDITION` / `version_mismatch` for a version that
+//!   is no longer stored, a deleted document's included, and
+//!   `ALREADY_EXISTS` for a taken id, both after the replay check as on the
+//!   server; and `INVALID_ARGUMENT` for an empty version, an `if_absent` of
+//!   `false` or an empty batch body, also after the replay check here, where
+//!   the server refuses them before it reserves the key — so a replay
+//!   carrying one under an applied key is absorbed here and refused there.
+//!   The SDK sends none of the three. A refusal keeps no marker. A
+//!   file's version is a twenty-digit counter, new on every committed upload
+//!   and shared by every file. A real server's generation only starts with
+//!   twenty digits, and a file still in its older storage layout reports
+//!   `legacy`, which never appears here.
+//! - **Batches.** `BatchGetDoc` and `BatchPutDoc` refuse an empty list, one
+//!   over the default `limits.max_batch_docs` (100) and a document named
+//!   twice. `BatchPutDoc` judges every document before it writes any,
+//!   prefixes a refusal with `docs[i]: ` and keeps that document's code and
+//!   reason, and scopes its key to the ordered list of documents, each
+//!   segment length-prefixed as the server does. Not modelled: the
+//!   `limits.max_doc_bytes` and `limits.max_batch_bytes` ceilings, the storage
+//!   quota, and the `INTERNAL` a TiKV transaction over 4 MiB can end in. A
+//!   batch read sees one state of the store because one `Mutex` guards
+//!   everything, so nothing here could catch a client that relied on more.
+//! - **`DeleteNode`.** The node and every edge with it at either end go in
+//!   one step, an absent node included, as on the server. **Not modelled:
+//!   the lock an `AddEdge` takes on both its endpoint nodes on TiKV** until
+//!   it commits. No edge write and node write ever meet here, so neither
+//!   fails with the `ABORTED` that lock gives whichever commits second; that
+//!   `ABORTED` only comes from [`FakeServer::fail_next`], before anything is
+//!   written. Nor can an orphan edge arise, except through
+//!   [`FakeServer::remove_node_leaving_its_edges`].
+//! - **Neighbor payloads.** `include_nodes` and `include_edges` fill
+//!   `node_json` and `edge_json` from the same locked state as the page, and
+//!   an orphan edge's neighbor comes without its `node_json`. There is no node
+//!   cache, so the server's reading past it is not modelled either.
+//! - **Ranges.** `Download`'s `offset`, `length` and `if_version` are checked
+//!   in the server's order — the arguments, the file, its version, then the
+//!   offset against its size — with `OUT_OF_RANGE` / `out_of_range` past the
+//!   end and an empty stream at it. The chunks are this fake's own grid
+//!   ([`DOWNLOAD_CHUNK`]) cut to the range, where the real server serves the
+//!   chunks the uploader sent.
+//! - **Comparisons.** `GT`, `GTE`, `LT` and `LTE` take exactly one bound, a
+//!   number or a string, and match only a field of the same type: numbers as
+//!   `f64`, strings byte by byte. There is no range index, so the
+//!   `UNAVAILABLE` / `range_index_building` of one still being built never
+//!   appears.
+//!
+//! [`FakeServer::act_as_rocia_db_1_0`] takes all of that away again, as a
+//! 1.0 server does. None of it is a RocksDB or a TiKV: no transactions, no
+//! indexes, no garbage collection, and nothing here proves anything about the
+//! real server's behaviour — only about the client's.
 //!
 //! Deduplication is keyed on `(request_id, operation, target)`, exactly as the
 //! proto and `UploadRequest.request_id`'s generated documentation state it —
@@ -84,8 +141,12 @@
 //! # Test knobs
 //!
 //! - [`FakeServer::fail_next`] scripts the next *n* calls of one RPC to fail
-//!   with a status code (with the right `reason`), which is how the retry,
-//!   refresh-and-retry and error-mapping paths are driven.
+//!   with a status code (with the `reason` [`reason_for`] derives from it, when
+//!   there is one), which is how the retry, refresh-and-retry and
+//!   error-mapping paths are driven.
+//! - [`FakeServer::land_next_then_fail`] lets the next `PutDoc` land and then
+//!   answers it with an error, keeping no record of its key, as the real
+//!   server does when it abandons a storage write as timed out.
 //! - [`FakeServer::delay`] makes one RPC sleep before answering, for the
 //!   deadline tests.
 //! - [`FakeServer::accept_only_tokens`] makes every RPC reject a bearer token
@@ -111,6 +172,16 @@
 //! - [`FakeServer::ignore_path_steps`] makes `ShortestPath` drop its `steps`
 //!   unread, as a server older than rocia-db 1.1.0-rc.2 does, for the tests of
 //!   what the client catches of such a server.
+//! - [`FakeServer::act_as_rocia_db_1_0`] answers as a rocia-db 1.0 server for
+//!   the rest of the test: the four RPCs 1.1.0 added are `UNIMPLEMENTED`, the
+//!   request fields it added are ignored, and no version comes back.
+//! - [`FakeServer::remove_node_leaving_its_edges`] leaves orphan edges
+//!   behind, as a store altered outside the API can hold, or a rocia-db 1.0
+//!   `AddEdge` racing a `DeleteNode` while 1.0 and 1.1 instances serve one
+//!   keyspace can leave.
+//! - [`FakeServer::absorbed_replays`] counts the calls of a write RPC answered
+//!   as a replay without writing, which is how a test tells a replay the
+//!   server absorbed from a write applied twice.
 //! - Every call is recorded with the `authorization` metadata it carried and
 //!   its full request as JSON ([`FakeServer::calls_for`]), so "the node
 //!   binding wrote this node id with that payload and reused the document's
@@ -298,11 +369,11 @@ struct RequestMarker {
 /// The marker for one write, or `None` when the call carried no `request_id`.
 ///
 /// An empty key is not a key, and the reason is the *absence* of field presence
-/// rather than its presence: `request_id` is a plain `string` on all seven write
-/// messages — the only `optional` field in the whole schema is
-/// `PageRequest.limit`, made so deliberately to regain presence — so `""` and
-/// "unset" are indistinguishable on the wire and nothing could tell them apart
-/// here either. A caller building its own `UploadRequest` for
+/// rather than its presence: `request_id` is a plain `string` on all nine write
+/// messages — the schema marks `optional` only the few fields whose absence
+/// must be told apart from their zero value, and `request_id` is not one — so
+/// `""` and "unset" are indistinguishable on the wire and nothing could tell
+/// them apart here either. A caller building its own `UploadRequest` for
 /// `upload_file_stream` therefore opts out of deduplication simply by leaving the
 /// field alone.
 fn request_marker(
@@ -334,7 +405,9 @@ struct State {
     edges: BTreeMap<(String, String), BTreeMap<String, StoredEdge>>,
     /// `(tenant, bucket) -> file_id -> file`.
     files: BTreeMap<(String, String), BTreeMap<String, StoredFile>>,
-    /// Registered by every write, like the real server's tenant registry.
+    /// Registered by every write that lands, like the real server's tenant
+    /// registry — except a file `Delete` that finds no file, as on rocia-db
+    /// 1.1.0.
     tenants: BTreeSet<String>,
     /// Idempotency markers for the writes that have actually landed, so a
     /// sequential replay of one is absorbed instead of applied twice.
@@ -344,6 +417,9 @@ struct State {
     /// scripted failure, an `AddEdge` to a missing node — leaves no marker, so a
     /// corrected retry with the same key is applied rather than absorbed.
     applied_requests: BTreeSet<RequestMarker>,
+    /// Calls answered `Ok` as a replay of a write already applied, without
+    /// writing, per RPC. See [`FakeServer::absorbed_replays`].
+    absorbed_replays: HashMap<&'static str, usize>,
     /// Scripted failures, oldest first, per RPC.
     failures: HashMap<String, VecDeque<Code>>,
     /// Set by [`FakeServer::land_next_then_fail`]: failures answered *after*
@@ -548,6 +624,19 @@ impl FakeServer {
         self.lock().calls.iter().filter(|c| c.rpc == rpc).count()
     }
 
+    /// How many calls of one write RPC the server answered `Ok` as a replay
+    /// of a write already applied under the same `(request_id, operation,
+    /// target)`, writing nothing. Every recorded call of a write RPC is
+    /// refused (writing nothing), absorbed or written — a `PutDoc` answered by
+    /// [`FakeServer::land_next_then_fail`] counts as written — so with
+    /// [`FakeServer::call_count`] this
+    /// tells a replay the server absorbed from a write it applied twice —
+    /// which an identical payload written again would leave invisible in the
+    /// store.
+    pub fn absorbed_replays(&self, rpc: &str) -> usize {
+        self.lock().absorbed_replays.get(rpc).copied().unwrap_or(0)
+    }
+
     /// The `authorization` metadata of every call, oldest first.
     pub fn authorizations(&self) -> Vec<Option<String>> {
         self.lock()
@@ -557,14 +646,17 @@ impl FakeServer {
             .collect()
     }
 
-    /// Forget every recorded call, so a later assertion counts only what
-    /// happened after this point.
+    /// Forget every recorded call and every absorbed replay counted so far,
+    /// so a later assertion counts only what happened after this point.
     pub fn clear_calls(&self) {
-        self.lock().calls.clear();
+        let mut state = self.lock();
+        state.calls.clear();
+        state.absorbed_replays.clear();
     }
 
     /// Fail the next `times` calls of `rpc` with `code`, carrying the
-    /// `reason` trailing metadata the real server would attach.
+    /// `reason` trailing metadata [`reason_for`] derives from it — which, for
+    /// a code whose reason the real server picks by cause, is none.
     pub fn fail_next(&self, rpc: &str, times: usize, code: Code) {
         let mut state = self.lock();
         let queue = state.failures.entry(rpc.to_string()).or_default();
@@ -681,8 +773,9 @@ impl FakeServer {
     }
 
     /// From now on, answer as a rocia-db 1.0 server would to a client of the
-    /// 1.1.0 contract: `DeleteNode`, `BatchGetDoc` and `BatchPutDoc` are
-    /// `UNIMPLEMENTED`; the four comparison operators are `INVALID_ARGUMENT`;
+    /// 1.1.0 contract: `DeleteNode`, `BatchGetDoc`, `BatchPutDoc` and
+    /// `ShortestPath` (which came with 1.1.0-rc.1) are `UNIMPLEMENTED`; the
+    /// four comparison operators are `INVALID_ARGUMENT`;
     /// every `version` comes back empty; and the request fields 1.1.0 added —
     /// write conditions, download ranges, neighbor payload flags — are
     /// ignored, as prost skips a field number it does not know.
@@ -693,9 +786,14 @@ impl FakeServer {
         self.lock().rocia_db_1_0 = true;
     }
 
-    /// Remove a node and leave its edges in place, as a server older than
-    /// the cascade of `DeleteNode` could: what remains are orphan edges,
-    /// whose neighbor rocia-db 1.1.0 lists without a node payload.
+    /// Remove a node and leave its edges in place: what remains are orphan
+    /// edges, whose neighbor rocia-db 1.1.0 lists without a node payload.
+    /// Once every instance runs rocia-db 1.1.0 no call produces this state —
+    /// `AddEdge` refuses a missing endpoint and, on TiKV, locks both, and
+    /// `DeleteNode` takes the node's edges with it — so it stands for the two
+    /// ways an orphan does arise: a store altered outside the API, and a
+    /// rocia-db 1.0 `AddEdge`, which does not lock its endpoint nodes, racing
+    /// a `DeleteNode` while 1.0 and 1.1 instances serve one keyspace.
     pub fn remove_node_leaving_its_edges(&self, tenant: &str, graph: &str, node_id: &str) {
         if let Some(nodes) = self
             .lock()
@@ -794,13 +892,18 @@ impl Drop for FakeServer {
 // Statuses
 // ---------------------------------------------------------------------------
 
-/// The `reason` trailing metadata the real server attaches to a status.
+/// The `reason` trailing metadata the real server attaches to a status, for
+/// the eight codes whose reason the code alone decides.
 ///
 /// Seven of the eight values are the snake_case name of the code;
-/// [`Code::Aborted`] is the exception and reads `conflict`. Codes the server
-/// never produces itself (`UNAVAILABLE` is the transport's, not the
-/// application's) carry no reason, so a test scripting one sees exactly what
-/// a real client would.
+/// [`Code::Aborted`] is the exception and reads `conflict`. Every other code
+/// carries no reason here. For the transport's own `UNAVAILABLE` that is what a
+/// real client sees too, but the server also raises `FAILED_PRECONDITION`,
+/// `RESOURCE_EXHAUSTED` and `UNAVAILABLE` itself, each with a reason naming
+/// the cause (`version_mismatch`, `tenant_purging`, `storage_quota_exceeded`,
+/// `write_timeout`, …): one of those scripted with [`FakeServer::fail_next`]
+/// is a status no real server sends. The handlers' own refusal of a stale
+/// version is the exception, see [`version_mismatch`].
 pub fn reason_for(code: Code) -> Option<&'static str> {
     match code {
         Code::InvalidArgument => Some("invalid_argument"),
@@ -941,8 +1044,10 @@ impl<'a> From<&'a pb::put_node_request::Condition> for WriteCondition<'a> {
 
 /// Judge a write condition against what is stored, as the server does — after
 /// the replay check, so a replay of a write that landed is absorbed whatever
-/// its condition says by now. An `Err` means nothing may be written, and no
-/// idempotency marker either.
+/// its condition says by now. The two `INVALID_ARGUMENT` arms are judged here
+/// too, where the server judges them before the replay check (see the module
+/// documentation). An `Err` means nothing may be written, and no idempotency
+/// marker either.
 fn judge_condition(
     condition: Option<WriteCondition<'_>>,
     stored: Option<&Vec<u8>>,
@@ -1050,11 +1155,16 @@ impl FakeService {
 impl State {
     /// `true` when this exact `(request_id, operation, target)` has already been
     /// applied, so the server absorbs the call and answers `Ok` without
-    /// touching the store.
-    fn absorbs_replay(&self, marker: &Option<RequestMarker>) -> bool {
-        marker
+    /// touching the store. Counted, for [`FakeServer::absorbed_replays`].
+    fn absorbs_replay(&mut self, marker: &Option<RequestMarker>) -> bool {
+        let Some(marker) = marker
             .as_ref()
-            .is_some_and(|marker| self.applied_requests.contains(marker))
+            .filter(|marker| self.applied_requests.contains(*marker))
+        else {
+            return false;
+        };
+        *self.absorbed_replays.entry(marker.operation).or_default() += 1;
+        true
     }
 
     /// Record that a write landed, so a later replay of it is absorbed.
@@ -1064,7 +1174,8 @@ impl State {
         }
     }
 
-    /// Register a tenant, the way every write on the real server does.
+    /// Register a tenant, the way a write that lands on the real server does
+    /// (see the file `Delete` handler for the one exception).
     fn register(&mut self, tenant_id: &str) {
         self.tenants.insert(tenant_id.to_string());
     }
@@ -1073,8 +1184,8 @@ impl State {
     /// than the last, counting from [`TIMESTAMP_BASE_UNIX_SECONDS`].
     ///
     /// Deterministic rather than wall-clock — the suite must not depend on when
-    /// it runs — and monotonic, so a replacement upload's `updated_at` is
-    /// genuinely later than the `created_at` it leaves alone. Formatted as
+    /// it runs — and monotonic, so a replacement upload's dates are genuinely
+    /// later than the ones it replaces. Formatted as
     /// RFC 3339 in UTC, which is what a caller's
     /// [`FileTimestamp::system_time`](rociadb_sdk::FileTimestamp::system_time)
     /// can read, unless [`FakeServer::emit_non_rfc3339_timestamps`] has asked
@@ -1611,13 +1722,16 @@ impl DocumentService for FakeService {
         self.enter_unary("BatchPutDoc", &request).await?;
         let request = request.into_inner();
         // The target is the ordered list of documents: the same list under the
-        // same key is a replay, another list under it is a new write.
-        let target = request
+        // same key is a replay, another list under it is a new write. Each
+        // segment is prefixed with its length, as the server does, so that two
+        // lists a separator would spell alike stay apart: `("a/b", "c")` and
+        // `("a", "b/c")`, or one id holding a comma and two ids.
+        let target: String = request
             .docs
             .iter()
-            .map(|doc| format!("{}/{}", doc.collection, doc.id))
-            .collect::<Vec<_>>()
-            .join(",");
+            .flat_map(|doc| [&doc.collection, &doc.id])
+            .map(|segment| format!("{}:{segment}", segment.len()))
+            .collect();
         let marker = request_marker(
             &request.request_id,
             "BatchPutDoc",
@@ -1942,6 +2056,11 @@ impl GraphService for FakeService {
         request: Request<pb::ShortestPathRequest>,
     ) -> Result<Response<pb::ShortestPathResponse>, Status> {
         self.enter_unary("ShortestPath", &request).await?;
+        // Not an RPC of rocia-db 1.0: it came with 1.1.0-rc.1, and a 1.0
+        // server never reads the request.
+        if self.lock().rocia_db_1_0 {
+            return Err(Status::unimplemented("ShortestPath"));
+        }
         let request = request.into_inner();
         // The checks the real server makes before it reads anything, in its
         // order and with its messages. Identifier syntax is not checked, as
@@ -2279,10 +2398,7 @@ impl FileService for FakeService {
         // `request` here closes the receive side, which is exactly what the
         // client then observes.
         if let Some(code) = self.lock().upload_reject_before_reading.take() {
-            return Err(Status::new(
-                code,
-                "upload rejected before reading the stream",
-            ));
+            return Err(status(code, "upload rejected before reading the stream"));
         }
         let mut stream = request.into_inner();
         let mut head: Option<pb::UploadRequest> = None;
@@ -2371,14 +2487,11 @@ impl FileService for FakeService {
             .entry((head.tenant_id.clone(), head.bucket.clone()))
             .or_default();
         // Caller-supplied dates are stored as written, on a replacement too;
-        // otherwise the fake stamps its clock and keeps a replaced file's
-        // `created_at`.
+        // otherwise the fake stamps its clock on both, as rocia-db stamps its
+        // commit time on both: a replacement does not carry the replaced
+        // file's `created_at` over.
         let (created_at, updated_at) = if head.created_at.is_empty() {
-            let created_at = files
-                .get(&head.file_id)
-                .map(|existing| existing.created_at.clone())
-                .unwrap_or_else(|| now.clone());
-            (created_at, now)
+            (now.clone(), now)
         } else {
             (head.created_at.clone(), head.updated_at.clone())
         };
@@ -2485,7 +2598,7 @@ impl FileService for FakeService {
         };
         if let Some((deliver, code, _)) = failure {
             chunks.truncate(deliver);
-            chunks.push(Err(Status::new(
+            chunks.push(Err(status(
                 code,
                 format!("download failed after {deliver} chunks"),
             )));
@@ -2531,10 +2644,16 @@ impl FileService for FakeService {
         if state.absorbs_replay(&marker) {
             return Ok(Response::new(()));
         }
-        state.register(&request.tenant_id);
-        // Idempotent.
-        if let Some(bucket) = state.files.get_mut(&(request.tenant_id, request.bucket)) {
-            bucket.remove(&request.file_id);
+        // Idempotent. A delete that finds no file registers nothing either:
+        // rocia-db 1.1.0 returns before its registry write, unlike the other
+        // three deletes, which register their tenant whatever they found.
+        let removed = state
+            .files
+            .get_mut(&(request.tenant_id.clone(), request.bucket))
+            .and_then(|bucket| bucket.remove(&request.file_id))
+            .is_some();
+        if removed {
+            state.register(&request.tenant_id);
         }
         state.mark_applied(marker);
         Ok(Response::new(()))

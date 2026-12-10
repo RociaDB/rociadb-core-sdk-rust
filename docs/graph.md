@@ -86,7 +86,9 @@ stops the batch like any other error. [Writing without
 overwriting](documents.md#writing-without-overwriting) has the full
 read-modify-write loop and the rules for its idempotency key; they hold for
 nodes too. A server older than rocia-db 1.1.0 reports no version and writes
-regardless of the condition.
+regardless of the condition — and during a rolling upgrade, a version read
+from a 1.1 instance does not stop a `put_nodes` from reaching one of those,
+so rely on a node condition only once no older instance is left.
 
 ### Deleting a node
 
@@ -104,11 +106,17 @@ client
 ```
 
 `delete_node` takes **every edge that touches the node** with it —
-outgoing, incoming and self-loops — in the same atomic write. The server
-refuses an edge to a missing node, so it leaves none dangling either:
-afterwards `get_node` is `NOT_FOUND`, `list_nodes` no longer names the node,
-and no neighbor read leads to it. A node written again under the same id
-starts with no edges.
+outgoing, incoming and self-loops — in the same atomic write. Afterwards
+`get_node` is `NOT_FOUND` and `list_nodes` no longer names the node. Once
+every instance runs rocia-db 1.1.0, the server, which refuses an edge to a
+missing node, leaves none dangling either: no neighbor read leads to the node,
+and a node written again under the same id starts with no edges. While
+rocia-db 1.0 instances still serve the same `tikv` keyspace, though — a
+rolling upgrade, or a rolling return to 1.0 — an `add_edge` served by one of
+them, which does not lock its endpoint nodes, can commit an edge to the node
+even after `delete_node` has returned. That edge stays: a neighbor read still
+leads to the deleted node, with no payload (see **A `None` payload** below),
+and a node written again under the same id starts with it.
 
 The cost follows the node's **degree**, not the size of the graph: three keys
 per edge, all in one transaction. For a node with a great many edges, delete
@@ -344,11 +352,21 @@ for entry in &page.items {
   payload is never newer or older than the page that lists it, and the read
   goes to the store, not through the cache that serves `get_node`.
 - **A `None` payload** means one of three things the entry cannot tell
-  apart: the options did not ask for it; the server predates rocia-db 1.1.0,
-  which ignores the options and answers with ids alone; or, for `node_json`,
-  the edge is an orphan whose node is gone — left by a server older than the
-  cascade of `delete_node`. The neighbor is still listed rather than failing
-  the page.
+  apart: the options did not ask for it; the instance that answered predates
+  rocia-db 1.1.0, which ignores the options and answers with ids alone —
+  during a rolling upgrade, one page can carry payloads and the next none;
+  or the record is
+  missing from the store — for `node_json`, the edge is an orphan whose node
+  is gone. The server still lists such a neighbor rather than failing the
+  page. Once every instance runs rocia-db 1.1.0, its API leaves no orphan
+  behind: `add_edge` refuses an edge to a missing node, and `delete_node`, the
+  only call that removes a node, takes the node's edges with it in the same
+  atomic write. An orphan comes from one of two places: a time when rocia-db
+  1.0 and 1.1 instances serve the same `tikv` keyspace — a rolling upgrade,
+  or a rolling return to 1.0 — during which an `add_edge` served by a 1.0
+  instance, which does not lock its endpoint nodes, can commit an edge to the
+  node a `delete_node` removes at the same moment; or a store altered outside
+  the API.
 - **Pagination is `neighbors_*`'s own**: the same `limit` rules and the same
   cursor scoping, which the options are not part of.
 - **The page is one message.** Payloads included, it must fit in the
@@ -419,10 +437,15 @@ node, for example) with more data still to come. One extra safety net: they
 also stop if a cursor repeats **any** cursor already used in the same pass,
 which catches a multi-step cycle and not just an immediate repeat.
 
-Either shape fails the whole page with `NOT_FOUND` if a neighbor's node is
-deleted between the two calls, since the page is decoded as a unit — where
-`neighbor_entries_*`, reading the page and the nodes on one state, would
-list it with no `node_json`.
+Either shape fails as a whole with `NOT_FOUND` if a neighbor's node is
+deleted after the `neighbors_*` page listed it and before its own `GetNode`,
+since the page is decoded as a unit. `neighbor_entries_*` has no such
+window: it reads the page and the nodes on one state, and `delete_node`
+removes a node's edges in the same atomic write as the node, so a neighbor
+deleted with `delete_node` is not listed at all, rather than listed without
+its `node_json` — unless an orphan edge leads to it, which only a store altered
+outside the API or a rocia-db 1.0 `add_edge` racing the delete leaves (see
+**A `None` payload** above).
 
 ## Shortest path
 

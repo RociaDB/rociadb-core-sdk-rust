@@ -22,16 +22,32 @@ impl RociaDbClient {
     ///
     /// **The registry this lists is a side effect of writes, not a set of
     /// tenants the server tracks directly.** A tenant id appears here only
-    /// after one of the seven write calls — [`RociaDbClient::put_document`],
-    /// [`RociaDbClient::delete_document`], [`RociaDbClient::put_node`],
-    /// [`RociaDbClient::add_edge`], [`RociaDbClient::delete_edge`],
-    /// [`RociaDbClient::upload_file`] and [`RociaDbClient::delete_file`] —
-    /// has actually committed data under it, never before. A tenant that has
-    /// only ever been read from does not show up: there is nothing to list
-    /// for it. Registration also follows the write rather than preceding
-    /// it, so a call rejected before storage is reached (a missing required
-    /// field, an oversized identifier, or any other `INVALID_ARGUMENT`)
-    /// registers nothing.
+    /// after one of the nine write RPCs has succeeded under it, never before:
+    /// [`RociaDbClient::put_document`],
+    /// [`RociaDbClient::batch_put_documents`],
+    /// [`RociaDbClient::delete_document`], [`RociaDbClient::put_node`] /
+    /// [`RociaDbClient::put_nodes`], [`RociaDbClient::delete_node`],
+    /// [`RociaDbClient::add_edge`] / [`RociaDbClient::add_edges`],
+    /// [`RociaDbClient::delete_edge`], the uploads
+    /// ([`RociaDbClient::upload_file`],
+    /// [`RociaDbClient::upload_file_chunked`] and
+    /// [`RociaDbClient::upload_file_stream`]) and
+    /// [`RociaDbClient::delete_file`]. A tenant that has only ever been read
+    /// from does not show up: there is nothing to list for it. Registration
+    /// also follows the write rather than preceding it, so a call rejected
+    /// before storage is reached (a missing required field, an oversized
+    /// identifier, or any other `INVALID_ARGUMENT`) registers nothing.
+    ///
+    /// **A delete registers its tenant even when it found nothing.**
+    /// [`RociaDbClient::delete_document`], [`RociaDbClient::delete_node`] and
+    /// [`RociaDbClient::delete_edge`] succeed on a target that does not
+    /// exist, and that success lists the tenant like any other write — an
+    /// empty tenant, until the garbage-collection pass described below drops
+    /// it. [`RociaDbClient::delete_file`] on a file that is not there is the
+    /// exception: it registers nothing. Registration is also a second write
+    /// the server makes after the call's own; if that one fails, the server
+    /// logs it and the call still succeeds, so a tenant can, rarely, hold
+    /// data without being listed here until its next write.
     ///
     /// **Deletion lags behind emptying a tenant.** Once a tenant's last
     /// document, node, edge and file are gone, it does not drop out of this
