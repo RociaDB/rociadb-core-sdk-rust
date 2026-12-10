@@ -41,7 +41,7 @@ The deep dives live in [`docs/`](docs/):
 
 ```toml
 [dependencies]
-rociadb-sdk = "2"
+rociadb-sdk = "2.1"
 ```
 
 **No system dependency is required.** The build script compiles the bundled
@@ -67,7 +67,7 @@ unreleased change, depend on a checkout or on git:
 ```toml
 [dependencies]
 rociadb-sdk = { path = "../rociadb-core-sdk-rust" }
-# or: rociadb-sdk = { git = "https://github.com/RociaDB/rociadb-core-sdk-rust", tag = "v2.1.0" }
+# or: rociadb-sdk = { git = "https://github.com/RociaDB/rociadb-core-sdk-rust", branch = "main" }
 ```
 
 For a runnable project that wires the SDK up end to end, see
