@@ -225,7 +225,9 @@ An empty batch is a `RociaDbError::Validation`, before any call. The server's
 limits are configurable and its own to enforce, all as `INVALID_ARGUMENT`: at
 most `limits.max_batch_docs` documents (100 by default), no document named
 twice, and for a write each body at most `limits.max_doc_bytes` and all of
-them together at most `limits.max_batch_bytes` (8 MiB by default). A read's
+them together at most `limits.max_batch_bytes` (8 MiB by default) — except a
+request larger than the server decodes at all, which its tonic refuses before
+the RPC runs with `OUT_OF_RANGE` and no `reason()`. A read's
 response carries every document found — up to a hundred times the size of
 one. A response over the client's `RociaDbBuilder::max_decoding_message_size`
 (4 MiB unless the builder raised it) fails the whole call with a
@@ -389,7 +391,8 @@ writes documents without index entries, and once the index has been filled
 nothing refuses a comparison over them: during a rolling upgrade, as soon as
 one 1.1 instance has filled it while others still run 1.0, and after a
 downgrade to 1.0 and back. A comparison on any field but `id` then succeeds
-and can leave out any document whose current value a 1.0 instance wrote — an
+and can leave out any document whose current value a 1.0 instance wrote after
+the fill had passed it — an
 `Eq`, `In` or `Contains` filter beside it does not help, the comparison still
 being answered from the index — until the server's operator reruns its range
 index rebuild (`POST /admin/index/rebuild`) once the last 1.0 instance has
@@ -469,7 +472,7 @@ RPC itself.
 | Rule | Detail |
 | ---- | ------ |
 | Identifier length (all RPCs) | Every field that becomes a storage-key segment — `tenant_id`, `collection`, `id`, `field`, `graph`, `node_id`, `edge_id`, `from`, `to`, each `via` waypoint of `shortest_path` (named `via[i]`), `label`, `bucket`, `file_id`, `request_id` — is rejected beyond **256 UTF-8 bytes** with `INVALID_ARGUMENT`, naming the offending field and the limit. Length counts bytes of the value as sent, not characters, so a multi-byte identifier is capped sooner than its character count suggests. The check runs at the boundary, before any key is built, so an oversized identifier never surfaces as `INTERNAL` from storage. |
-| JSON payload size | The encoded payload of `put_document`, `put_node` and `add_edge` must not exceed the server's `limits.max_doc_bytes`, **2 MiB by default**. Larger payloads are `INVALID_ARGUMENT`. |
+| JSON payload size | The encoded payload of `put_document`, `put_node` and `add_edge` must not exceed the server's `limits.max_doc_bytes`, **2 MiB by default**. Larger payloads are `INVALID_ARGUMENT`, up to the largest request the server decodes at all — a limit it derives from its `limits.*` settings, never below 4 MiB. Over that, the server's tonic refuses the request before the RPC runs, with `OUT_OF_RANGE` and no `reason()`; see [*Reading a status*](errors-and-retries.md#reading-a-status). |
 | Document body | Any JSON value — an object, an array or a scalar; unlike a node's, it need not be an object. Only the top-level fields of an object are indexed, so a document that is not an object is matched by no `search_documents` or `query_documents` filter on a field of its body, though `get_document` and `list_documents` still return it. |
 | `search_documents` value | Must serialize to a JSON **scalar** — a string, number, bool or null. An object or array is `INVALID_ARGUMENT`. |
 | `query_documents` with `Contains` | Case-insensitive substring match, but a term shorter than **3 characters is not indexable**. A query in which *no* filter is indexable is refused with `INVALID_ARGUMENT` rather than served from a full scan — pair a short term with an `Eq` or `In` filter on another field. |

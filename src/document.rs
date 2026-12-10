@@ -228,7 +228,8 @@ impl DocumentWriteOptions {
 /// as soon as one 1.1 instance has filled it while others still run 1.0, and
 /// after a downgrade to 1.0 and back. A comparison on any field but `id`
 /// then succeeds and can leave out any document whose current value a 1.0
-/// instance wrote — with or without another filter beside it — until the
+/// instance wrote after the fill had passed it — with or without another
+/// filter beside it — until the
 /// server's operator reruns its range index rebuild
 /// (`POST /admin/index/rebuild`) once the last 1.0 instance has stopped. It
 /// never returns a document that does not match.
@@ -1015,7 +1016,11 @@ impl RociaDbClient {
     /// `limits.max_batch_docs` documents (100 by default), each body at most
     /// `limits.max_doc_bytes`, all of them together at most
     /// `limits.max_batch_bytes` (8 MiB by default), and no document named
-    /// twice. The storage quota is judged on the batch as a whole. On the TiKV
+    /// twice — except a request larger than the server decodes at all, which
+    /// its tonic refuses before the handler with an `OUT_OF_RANGE` that has no
+    /// [`reason`](RociaDbError::reason) (see
+    /// [`max_decoding_message_size`](crate::RociaDbBuilder::max_decoding_message_size)).
+    /// The storage quota is judged on the batch as a whole. On the TiKV
     /// backend, a batch over 4 MiB can fail with `INTERNAL`.
     ///
     /// Needs rocia-db 1.1.0 or later: an older server does not have the RPC and

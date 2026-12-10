@@ -142,8 +142,9 @@ impl NeighborOptions {
 ///   [`RociaDbClient::delete_node`], the only call that removes a node, takes
 ///   the node's edges with it in the same atomic write, so a neighbor deleted
 ///   through the API is not listed at all. An orphan comes from one of two
-///   places: a rolling upgrade on the `tikv` backend, where an `add_edge`
-///   served by a rocia-db 1.0 instance, which does not lock its endpoint
+///   places: a time when rocia-db 1.0 and 1.1 instances serve the same `tikv`
+///   keyspace — a rolling upgrade, or a rolling return to 1.0 — during which
+///   an `add_edge` served by a 1.0 instance, which does not lock its endpoint
 ///   nodes, can commit an edge to the node a `delete_node` removes at the same
 ///   moment; or a store altered outside the API.
 #[non_exhaustive]
@@ -1298,14 +1299,20 @@ impl RociaDbClient {
     /// Delete one node, and with it every edge that touches it.
     ///
     /// **The edges go too**, in the same atomic write: outgoing, incoming and
-    /// self-loops, each with its adjacency entries on both sides. The server
-    /// refuses an edge to a node that does not exist (see
-    /// [`RociaDbClient::add_edge`]), so it leaves none behind either. Once
-    /// this returns, [`RociaDbClient::get_node`] answers `NOT_FOUND`,
-    /// [`RociaDbClient::list_nodes`] no longer names the node, and no
-    /// [`RociaDbClient::neighbors_out`] or [`RociaDbClient::neighbors_in`]
-    /// leads to it. A node written again later under the same `node_id`
-    /// starts with no edges.
+    /// self-loops, each with its adjacency entries on both sides. Once this
+    /// returns, [`RociaDbClient::get_node`] answers `NOT_FOUND` and
+    /// [`RociaDbClient::list_nodes`] no longer names the node. Once every
+    /// instance runs rocia-db 1.1.0, the server, which refuses an edge to a
+    /// node that does not exist (see [`RociaDbClient::add_edge`]), leaves no
+    /// edge behind either: no [`RociaDbClient::neighbors_out`] or
+    /// [`RociaDbClient::neighbors_in`] leads to the node, and a node written
+    /// again later under the same `node_id` starts with no edges. While
+    /// rocia-db 1.0 instances still serve the same `tikv` keyspace, though, an
+    /// `add_edge` served by one of them, which does not lock its endpoint
+    /// nodes, can commit an edge to this node even after this call has
+    /// returned. That edge stays: a neighbor read still leads to the deleted
+    /// node, with no payload (see [`NeighborEntry`]), and a node written again
+    /// under the same `node_id` starts with it.
     ///
     /// **The cost follows the node's degree**, not the size of the graph: the
     /// server removes three keys per edge, all in one transaction. A node

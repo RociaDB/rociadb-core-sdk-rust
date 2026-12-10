@@ -1152,12 +1152,15 @@ impl RociaDbBuilder {
     /// big before then. The missing `reason` sets it apart from the server's
     /// `OUT_OF_RANGE` for an offset past the end of a file, which carries
     /// `out_of_range` — but not from a *request* over the server's own size
-    /// limit (which rocia-db derives from `limits.max_doc_bytes` and
-    /// `limits.max_batch_bytes`): the server's tonic refuses that one the same
-    /// way, no `reason`, with the same "decoded message length too large"
+    /// limit (one rocia-db derives from its `limits.*` settings and never sets
+    /// below 4 MiB): the server's tonic refuses that one the same way, no
+    /// `reason`, with the same kind of "decoded message length too large"
     /// message. Raising this ceiling does nothing for it; only a smaller
-    /// request does. The call usually tells the two apart: an oversized write
-    /// or query filter is the request, a large read the response. A unary
+    /// request does. The call usually tells the two apart — an oversized write
+    /// is the request, a large read the response — though a
+    /// [`query_documents`](RociaDbClient::query_documents) with a large filter
+    /// can be either. The message names the limit it applied: when that is
+    /// not this ceiling, the server refused the request. A unary
     /// call returns nothing of its response. A download's messages are its
     /// chunks, so the call that opens the stream succeeds and the first chunk
     /// over the ceiling fails
@@ -1240,11 +1243,11 @@ impl RociaDbBuilder {
     /// [`RociaDbError::Config`] for anything wrong with the configuration —
     /// a missing or malformed host, a missing `AUTH_*` value, a zero
     /// timeout, a zero [`max_file_bytes`](Self::max_file_bytes), a TLS
-    /// configuration the endpoint rejects — all detected before any socket is
-    /// opened, except a missing `AUTH_*` value and a zero
-    /// [`request_timeout`](Self::request_timeout), which are checked once the
-    /// connection is made. [`RociaDbError::Connection`] when the dial itself
-    /// fails, and
+    /// configuration the endpoint rejects, an OAuth2 HTTP client that cannot
+    /// be built — all detected before any socket is opened, except a missing
+    /// `AUTH_*` value, a zero [`request_timeout`](Self::request_timeout) and
+    /// the OAuth2 HTTP client, which are checked once the connection is made.
+    /// [`RociaDbError::Connection`] when the dial itself fails, and
     /// [`RociaDbError::Auth`] when the IdP does.
     pub async fn build(&self) -> Result<RociaDbClient> {
         let host = self
@@ -1260,8 +1263,8 @@ impl RociaDbBuilder {
         let connect_timeout = resolve_connect_timeout(self.connect_timeout)?;
         // Resolved here rather than inside `build_on_channel` so that a zero
         // ceiling is caught before a socket is opened (a zero
-        // `request_timeout` and a missing `AUTH_*` value are only caught
-        // after it).
+        // `request_timeout`, a missing `AUTH_*` value and an OAuth2 HTTP
+        // client that cannot be built are only caught after it).
         let max_file_bytes = resolve_max_file_bytes(self.max_file_bytes)?;
         let tls_config = self
             .tls_config

@@ -8,8 +8,8 @@
 mod support;
 
 use rociadb_sdk::{
-    Bytes, DownloadRange, FileStreamUploadOptions, FileUploadOptions, RociaDbBuilder, RociaDbError,
-    UploadRequest, WriteOptions,
+    Bytes, DownloadRange, FileStreamUploadOptions, FileUploadOptions, RociaDbBuilder,
+    RociaDbClient, RociaDbError, UploadRequest, WriteOptions,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -45,12 +45,26 @@ const BUCKET: &str = "assets";
 /// refreshing.
 const INSIDE_THE_REFRESH_MARGIN_SECS: u64 = 4;
 
-/// Make the server accept only tokens the IdP has not issued yet — the next
-/// few, whichever task mints them — and return how many it had issued. A test
-/// that pinned one token number would fail whenever the background refresh
-/// fitted a tick in first, which is the scheduler, not the SDK; with this, a
-/// call that goes out at all goes out with a token issued after this point.
-fn accept_only_tokens_issued_from_now(server: &FakeServer, idp: &MockIdp) -> usize {
+/// Settle the client's token, then make the server accept only tokens the IdP
+/// has not issued yet — the next few, whichever task mints them — and return
+/// how many it had issued. A test that pinned one token number would fail
+/// whenever the background refresh fitted a tick in first, which is the
+/// scheduler, not the SDK. Settling first matters too: a background refresh can
+/// be in flight, its token issued by the IdP but not yet installed, and the
+/// call's pre-flight would coalesce into it and carry a token the snapshot
+/// refuses. `refresh_auth_token` waits for any such refresh, so afterwards the
+/// last token issued is the one the client holds — still inside the margin, so
+/// the call's own pre-flight must refresh again. With this, a call that goes
+/// out at all goes out with a token issued after this point.
+async fn accept_only_tokens_issued_from_now(
+    client: &RociaDbClient,
+    server: &FakeServer,
+    idp: &MockIdp,
+) -> usize {
+    client
+        .refresh_auth_token()
+        .await
+        .expect("settling the token must succeed");
     let issued = idp.issued_tokens().len();
     server.accept_only_tokens((issued + 1..=issued + 4).map(|n| format!("token-{n}")));
     issued
@@ -524,7 +538,7 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_chunked_opens_th
     let server = FakeServer::start().await;
     let client = server.authenticated_client(&idp).await;
     assert_eq!(idp.requests(), 1, "build() issued token-1");
-    let issued = accept_only_tokens_issued_from_now(&server, &idp);
+    let issued = accept_only_tokens_issued_from_now(&client, &server, &idp).await;
     let bytes = payload(2048);
 
     client
@@ -562,7 +576,7 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_stream_opens_the
     let idp = MockIdp::start_with_expires_in(INSIDE_THE_REFRESH_MARGIN_SECS).await;
     let server = FakeServer::start().await;
     let client = server.authenticated_client(&idp).await;
-    let issued = accept_only_tokens_issued_from_now(&server, &idp);
+    let issued = accept_only_tokens_issued_from_now(&client, &server, &idp).await;
     let bytes = payload(512);
 
     client
@@ -615,7 +629,7 @@ async fn a_nearly_expired_token_is_refreshed_before_a_download_opens() {
         Some("token-1"),
         "build()'s token is always the first issued"
     );
-    let issued = accept_only_tokens_issued_from_now(&server, &idp);
+    let issued = accept_only_tokens_issued_from_now(&client, &server, &idp).await;
     server.clear_calls();
 
     assert_eq!(
@@ -653,7 +667,7 @@ async fn a_nearly_expired_token_is_refreshed_before_a_range_download_opens() {
         )
         .await
         .expect("seeding must succeed");
-    let issued = accept_only_tokens_issued_from_now(&server, &idp);
+    let issued = accept_only_tokens_issued_from_now(&client, &server, &idp).await;
     server.clear_calls();
 
     let mut stream = client

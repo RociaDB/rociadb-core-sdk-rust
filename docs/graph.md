@@ -355,11 +355,12 @@ for entry in &page.items {
   page. Once every instance runs rocia-db 1.1.0, its API leaves no orphan
   behind: `add_edge` refuses an edge to a missing node, and `delete_node`, the
   only call that removes a node, takes the node's edges with it in the same
-  atomic write. An orphan comes from one of two places: a rolling upgrade on
-  the `tikv` backend, where an `add_edge` served by a rocia-db 1.0 instance,
-  which does not lock its endpoint nodes, can commit an edge to the node a
-  `delete_node` removes at the same moment; or a store altered outside the
-  API.
+  atomic write. An orphan comes from one of two places: a time when rocia-db
+  1.0 and 1.1 instances serve the same `tikv` keyspace — a rolling upgrade,
+  or a rolling return to 1.0 — during which an `add_edge` served by a 1.0
+  instance, which does not lock its endpoint nodes, can commit an edge to the
+  node a `delete_node` removes at the same moment; or a store altered outside
+  the API.
 - **Pagination is `neighbors_*`'s own**: the same `limit` rules and the same
   cursor scoping, which the options are not part of.
 - **The page is one message.** Payloads included, it must fit in the
@@ -436,7 +437,9 @@ since the page is decoded as a unit. `neighbor_entries_*` has no such
 window: it reads the page and the nodes on one state, and `delete_node`
 removes a node's edges in the same atomic write as the node, so a neighbor
 deleted with `delete_node` is not listed at all, rather than listed without
-its `node_json`.
+its `node_json` — unless an orphan edge leads to it, which only a store altered
+outside the API or a rocia-db 1.0 `add_edge` racing the delete leaves (see
+**A `None` payload** above).
 
 ## Shortest path
 

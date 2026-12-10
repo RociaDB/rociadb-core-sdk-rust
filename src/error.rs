@@ -44,9 +44,9 @@ pub type Result<T> = std::result::Result<T, RociaDbError>;
 /// missing `AUTH_*` value, a zero timeout, a zero
 /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), a TLS config the
 /// endpoint rejects). Most are caught before anything is dialed, but not all:
-/// [`build`](crate::RociaDbBuilder::build) connects *before* it reads the
-/// `AUTH_*` environment variables or validates
-/// [`request_timeout`](crate::RociaDbBuilder::request_timeout), so those two
+/// [`build`](crate::RociaDbBuilder::build) connects *before* it validates
+/// [`request_timeout`](crate::RociaDbBuilder::request_timeout) and sets up
+/// authentication (the `AUTH_*` values, the OAuth2 HTTP client), so those
 /// surface after a connection has been opened and dropped — a `Config` error
 /// is not a promise that no socket was touched;
 /// [`RociaDbError::Connection`] is a genuine dial or transport failure
@@ -108,18 +108,21 @@ pub enum RociaDbError {
         status: tonic::Status,
     },
 
-    /// The client is misconfigured, detected by
-    /// [`crate::RociaDbBuilder`]: a missing host, a host URL carrying a path, query string or fragment, a
+    /// The client is misconfigured, detected by [`crate::RociaDbBuilder`]: a
+    /// missing host, a host URL carrying a path, query string or fragment, a
     /// missing `AUTH_TOKEN_URL` / `AUTH_CLIENT_ID` / `AUTH_CLIENT_SECRET`, a
     /// zero [`connect_timeout`](crate::RociaDbBuilder::connect_timeout),
     /// [`request_timeout`](crate::RociaDbBuilder::request_timeout) or
-    /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), or a
-    /// [`ClientTlsConfig`](crate::ClientTlsConfig) the endpoint rejects.
+    /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), a
+    /// [`ClientTlsConfig`](crate::ClientTlsConfig) the endpoint rejects, or an
+    /// OAuth2 HTTP client that cannot be built (on Linux, a system trust store
+    /// holding no CA certificate).
     ///
     /// Most of these are caught before anything is dialed, but not all:
-    /// [`build`](crate::RociaDbBuilder::build) connects *before* it reads the
-    /// `AUTH_*` environment variables and checks `request_timeout`, so those
-    /// two are reported after a connection was opened and dropped. No RPC and
+    /// [`build`](crate::RociaDbBuilder::build) connects *before* it checks
+    /// `request_timeout` and sets up authentication, so a missing `AUTH_*`
+    /// value, a zero `request_timeout` and an OAuth2 HTTP client that cannot be
+    /// built are reported after a connection was opened and dropped. No RPC and
     /// no token request has been sent when this is returned, and retrying the
     /// same `build()` will fail identically: the fix is always to change the
     /// configuration. Contrast [`RociaDbError::Connection`], which means the
@@ -147,8 +150,9 @@ pub enum RociaDbError {
     /// This is a genuine transport failure against a configuration that was
     /// itself accepted — a configuration mistake is
     /// [`RociaDbError::Config`] instead, and is reported before any dial —
-    /// except a missing `AUTH_*` value and a zero `request_timeout`, which
-    /// [`build`](crate::RociaDbBuilder::build) checks only once it has
+    /// except a missing `AUTH_*` value, a zero `request_timeout` and an OAuth2
+    /// HTTP client that cannot be built, which
+    /// [`build`](crate::RociaDbBuilder::build) reports only once it has
     /// connected.
     ///
     /// **Only the initial dial produces this variant.** It comes from

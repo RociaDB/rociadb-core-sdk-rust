@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incomplete. A rocia-db 1.0 instance writes documents without entries in it, so
   in two cases a `query_documents` with a `Gt`, `Gte`, `Lt` or `Lte` filter on
   any field but `id` succeeds and can leave out any document whose current
-  value a 1.0 instance wrote: during a rolling upgrade, once one 1.1 instance has
+  value a 1.0 instance wrote after the index's background fill had passed it
+  (the fill indexes every value written before it reaches a document): during
+  a rolling upgrade, once one 1.1 instance has
   filled the index, and after a downgrade to 1.0 and back. An `Eq`, `In` or
   `Contains` filter beside it does not help. This lasts until the server's
   operator reruns `POST /admin/index/rebuild` once no 1.0 instance is left. See
@@ -59,10 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unlike the server's `OUT_OF_RANGE` for an offset past the end of a file
   (reason `out_of_range`). A request over the server's own size limit is
   refused the same reason-less way, by the server's tonic, and raising
-  `max_decoding_message_size` does nothing for it: the call tells the two
-  apart, a large write or query filter being the request and a large read the
-  response. On a
-  download the refused message is a chunk, so the error comes from the stream,
+  `max_decoding_message_size` does nothing for it. The call usually tells the
+  two apart — a large write is the request, a large read the response — though
+  a `query_documents` with a large filter can be either; the message names the
+  limit it applied, and when that is not the client's ceiling, the server
+  refused the request. On a download the refused message is a chunk, so the
+  error comes from the stream,
   not from the call that opens it. `batch_get_documents` and `docs/documents.md`
   now name the code too, and `RociaDbError::reason()` and
   `docs/errors-and-retries.md` no longer call `DEADLINE_EXCEEDED` the only
@@ -86,9 +90,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete the declared size is held back, so nothing is published and a file
   already stored under that `file_id` is unchanged. The guide's variant table no
   longer says every `Config` error comes before a connection: a missing `AUTH_*`
-  value or a zero `request_timeout` is reported after `build()` has connected.
-  Nor do `RociaDbError::Config`, `RociaDbError::Connection` and
-  `RociaDbBuilder::build`.
+  value, a zero `request_timeout` or an OAuth2 HTTP client that cannot be built
+  is reported after `build()` has connected. Nor do `RociaDbError::Config`,
+  `RociaDbError::Connection` and `RociaDbBuilder::build`.
 - **The server tries a conflicting document write five times in all, not five
   more times, now documented.** The docs and the 2.1.0 notes promised
   `put_document`, `batch_put_documents` and `delete_document` five internal
@@ -104,14 +108,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other server-side rules.
 - **The graph guide said `neighbor_entries_*` list a neighbor whose node was
   deleted, with no `node_json`; they do not list it at all**, because
-  `delete_node` removes the node's edges in the same atomic write.
+  `delete_node` removes the node's edges in the same atomic write, unless an
+  orphan edge leads to it (below).
   `NeighborEntry` and the guide also no longer put a `None` `node_json` down to
   a server "older than the cascade of `delete_node`": no rocia-db release
   deletes a node without its edges. An orphan edge comes from a store altered
-  outside the API, or from a rolling upgrade on the `tikv` backend, where an
-  `add_edge` served by a rocia-db 1.0 instance, which does not lock its
+  outside the API, or from a time when rocia-db 1.0 and 1.1 instances serve the
+  same `tikv` keyspace — a rolling upgrade, or a rolling return to 1.0 — during
+  which an `add_edge` served by a 1.0 instance, which does not lock its
   endpoint nodes, can commit an edge to the node a `delete_node` removes at the
-  same moment.
+  same moment. `delete_node`'s own documentation says so too.
 - **`get_edge` called itself the only read that returns an edge's properties.**
   Against rocia-db 1.1.0 or later, `neighbor_entries_out` and
   `neighbor_entries_in` with `NeighborOptions::with_include_edges` return them

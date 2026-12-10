@@ -177,7 +177,8 @@
 //!   request fields it added are ignored, and no version comes back.
 //! - [`FakeServer::remove_node_leaving_its_edges`] leaves orphan edges
 //!   behind, as a store altered outside the API can hold, or a rocia-db 1.0
-//!   `AddEdge` racing a `DeleteNode` during a rolling upgrade can leave.
+//!   `AddEdge` racing a `DeleteNode` while 1.0 and 1.1 instances serve one
+//!   keyspace can leave.
 //! - [`FakeServer::absorbed_replays`] counts the calls of a write RPC answered
 //!   as a replay without writing, which is how a test tells a replay the
 //!   server absorbed from a write applied twice.
@@ -791,8 +792,8 @@ impl FakeServer {
     /// `AddEdge` refuses a missing endpoint and, on TiKV, locks both, and
     /// `DeleteNode` takes the node's edges with it — so it stands for the two
     /// ways an orphan does arise: a store altered outside the API, and a
-    /// rocia-db 1.0 `AddEdge`, which locks nothing, racing a `DeleteNode`
-    /// during a rolling upgrade.
+    /// rocia-db 1.0 `AddEdge`, which does not lock its endpoint nodes, racing
+    /// a `DeleteNode` while 1.0 and 1.1 instances serve one keyspace.
     pub fn remove_node_leaving_its_edges(&self, tenant: &str, graph: &str, node_id: &str) {
         if let Some(nodes) = self
             .lock()

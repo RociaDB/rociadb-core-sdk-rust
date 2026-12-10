@@ -13,7 +13,7 @@ to stay forward-compatible. Every variant implements `std::error::Error`, so
 | Variant | Raised when |
 | ------- | ----------- |
 | `Status { operation, status }` | a gRPC call returned a non-OK status; carries the raw `tonic::Status`, so nothing is lost compared with calling the generated client directly |
-| `Config { message, source }` | the client is misconfigured, detected by `RociaDbBuilder` before any connection is attempted — except a missing `AUTH_*` value or a zero `request_timeout`, which `build()` only checks once it has connected |
+| `Config { message, source }` | the client is misconfigured, detected by `RociaDbBuilder` before any connection is attempted — except a missing `AUTH_*` value, a zero `request_timeout` or an OAuth2 HTTP client that cannot be built (on Linux, a system trust store holding no CA certificate), which `build()` only checks once it has connected |
 | `Connection { message, source }` | a genuine dial or transport failure: DNS, a refused or reset connection, a connect timeout, a TLS handshake |
 | `Auth { message, source }` | obtaining or refreshing the upstream token failed |
 | `Encode { context, source }` | a value could not be serialized to JSON before being sent |
@@ -172,11 +172,13 @@ which is what a
 refuses as it arrives. The server's `OUT_OF_RANGE` for an offset past the end
 of a file carries `out_of_range`, but a missing `reason()` alone does not say
 the client refused the message: the server's tonic refuses a *request* over
-its own size limit (derived from `limits.max_doc_bytes` and
-`limits.max_batch_bytes`) the same way, with no `reason()` and the same
-"decoded message length too large" message. A large write or query filter
-points at the request, which only a smaller request fixes; a large read points
-at the response, which `max_decoding_message_size` fixes. Anything branching on
+its own size limit (derived from the server's `limits.*` settings, never below
+4 MiB) the same way, with no `reason()` and the same kind of "decoded message
+length too large" message. A large write points at the request, which only a
+smaller request fixes; a large read points at the response, which
+`max_decoding_message_size` fixes; a `query_documents` with a large filter can
+be either. The message names the limit it applied: when that is not the
+client's ceiling, the server refused the request. Anything branching on
 `reason()` has to handle `None`, which is the second reason to prefer `code()`
 for control flow.
 
