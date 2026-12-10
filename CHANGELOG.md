@@ -11,7 +11,7 @@ The package published to crates.io as 2.1.0 was built from commit `33ffdd7`,
 not from the commit the `v2.1.0` tag names (`3c8048c`). Their library code is
 identical. The package also carries the corrections to the documentation and
 the tests listed under *Fixed* below, which the tag does not: where an entry
-there says what the documentation said, it means the tag's.
+there says what the documentation or these notes said, it means the tag's.
 
 ### Added
 
@@ -256,12 +256,13 @@ there says what the documentation said, it means the tag's.
   upload's date, and the `docs/files.md` example that called a file with `updated_at` later than
   `created_at` "replaced" never fired against a real server. Keep the first date
   yourself, or pass it back with `FileUploadOptions::with_timestamps`; to tell
-  whether a file was re-uploaded, compare `version`. The test harness had the
-  same mistake and now stamps both dates.
+  whether a file was re-uploaded, compare `version` when both reads report one.
+  The test harness had the same mistake and now stamps both dates.
 - **The *Changed* entry above on `FileMetadata` equality is corrected in
-  place.** It first said that two `FileMetadata` of the same bytes could now
-  compare unequal, but a re-upload the server dated already made them unequal in
-  2.0. 2.1.0 added two new cases: a re-upload that kept its dates with
+  place.** At the `v2.1.0` tag it said that two `FileMetadata` of the same bytes
+  could now compare unequal, but a re-upload the server dated already made them
+  unequal in 2.0. This release added two new cases: a re-upload that kept its
+  dates with
   `FileUploadOptions::with_timestamps`, now unequal by `version`, and one
   unchanged file read from a server older than rocia-db 1.1.0 (`version` is
   `None`) and from a 1.1.0 server. Compare `checksum` and `size_bytes` to detect
@@ -287,8 +288,7 @@ there says what the documentation said, it means the tag's.
   with a higher ceiling then tells, a refusal naming the same limit again being
   the server's. On a download the refused message is a chunk, so the error
   comes from the stream, not from the call that opens it. `batch_get_documents`
-  and `docs/documents.md`
-  now name the code too, and `RociaDbError::reason()` and
+  and `docs/documents.md` now name the code too, and `RociaDbError::reason()` and
   `docs/errors-and-retries.md` no longer call `DEADLINE_EXCEEDED` the only
   status without a `reason`.
 - **The size rules for `put_document`, `put_node`, `add_edge` and
@@ -314,9 +314,8 @@ there says what the documentation said, it means the tag's.
   and the table in `docs/errors-and-retries.md` now also name the refusals this
   release added, all raised before any call: an empty batch to
   `batch_get_documents` or `batch_put_documents`, an empty `if_version` (a write
-  condition or a
-  `DownloadRange`), and a `DownloadRange` with a zero `length`. The `Validation`
-  documentation also said a size mismatch in `upload_file_chunked` could follow
+  condition or a `DownloadRange`), and a `DownloadRange` with a zero `length`.
+  The `Validation` documentation also said a size mismatch in `upload_file_chunked` could follow
   a file the server had already committed; since 2.0.0 the chunk that would
   complete the declared size is held back, so nothing is published and a file
   already stored under that `file_id` is unchanged. The guide's variant table no
@@ -325,9 +324,9 @@ there says what the documentation said, it means the tag's.
   is reported after `build()` has connected. Nor do `RociaDbError::Config`,
   `RociaDbError::Connection` and `RociaDbBuilder::build`.
 - **The server tries a conflicting document write five times in all, not five
-  more times, now documented.** The docs and these notes as first written
-  promised `put_document`, `batch_put_documents` and `delete_document` five
-  internal retries. rocia-db 1.1.0 runs the document's transaction at most five
+  more times, now documented.** The docs and the *Changed* entry above on
+  `ABORTED`, as the `v2.1.0` tag has them, promised `put_document`,
+  `batch_put_documents` and `delete_document` five internal retries. rocia-db 1.1.0 runs the document's transaction at most five
   times — the first attempt and four retries, 10 to 80 ms apart — and only on a
   write conflict, not on the `request_id` bookkeeping around it. Nothing changes
   for a caller: `ABORTED` is still replayed. See `docs/errors-and-retries.md`.
