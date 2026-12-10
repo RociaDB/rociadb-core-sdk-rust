@@ -106,11 +106,17 @@ client
 ```
 
 `delete_node` takes **every edge that touches the node** with it —
-outgoing, incoming and self-loops — in the same atomic write. The server
-refuses an edge to a missing node, so it leaves none dangling either:
-afterwards `get_node` is `NOT_FOUND`, `list_nodes` no longer names the node,
-and no neighbor read leads to it. A node written again under the same id
-starts with no edges.
+outgoing, incoming and self-loops — in the same atomic write. Afterwards
+`get_node` is `NOT_FOUND` and `list_nodes` no longer names the node. Once
+every instance runs rocia-db 1.1.0, the server, which refuses an edge to a
+missing node, leaves none dangling either: no neighbor read leads to the node,
+and a node written again under the same id starts with no edges. While
+rocia-db 1.0 instances still serve the same `tikv` keyspace, though — a
+rolling upgrade, or a rolling return to 1.0 — an `add_edge` served by one of
+them, which does not lock its endpoint nodes, can commit an edge to the node
+even after `delete_node` has returned. That edge stays: a neighbor read still
+leads to the deleted node, with no payload (see **A `None` payload** below),
+and a node written again under the same id starts with it.
 
 The cost follows the node's **degree**, not the size of the graph: three keys
 per edge, all in one transaction. For a node with a great many edges, delete

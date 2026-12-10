@@ -65,12 +65,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two apart — a large write is the request, a large read the response — though
   a `query_documents` with a large filter can be either; the message names the
   limit it applied, and when that is not the client's ceiling, the server
-  refused the request. On a download the refused message is a chunk, so the
+  refused the request. The two can be equal (rocia-db 1.0 at its default
+  limits applies exactly 4 MiB, the client's default); the size the message
+  found then tells, the request's own size meaning the server. On a download
+  the refused message is a chunk, so the
   error comes from the stream,
   not from the call that opens it. `batch_get_documents` and `docs/documents.md`
   now name the code too, and `RociaDbError::reason()` and
   `docs/errors-and-retries.md` no longer call `DEADLINE_EXCEEDED` the only
   status without a `reason`.
+- **The size rules for `put_document`, `put_node`, `add_edge` and
+  `batch_put_documents` promised `INVALID_ARGUMENT` for any payload or batch
+  over the server's limits.** That holds only up to the largest request the
+  server decodes at all, a limit it derives from its `limits.*` settings and
+  never sets below 4 MiB. A larger request is refused by the server's tonic
+  before the RPC runs, as a `RociaDbError::Status` with code `OUT_OF_RANGE` and
+  no `reason()`, and raising `max_decoding_message_size` does nothing for it.
+  Code that reads `INVALID_ARGUMENT` from one of these writes as "too big" has
+  to read this `OUT_OF_RANGE` the same way. `docs/documents.md` and
+  `batch_put_documents` now say so.
 - **`download_file_range` was missing from the lists of calls it behaves like.**
   Exactly like `download_file_stream`, as since 2.1.0, its opening call gets the
   pre-flight token refresh and one replay after `UNAUTHENTICATED`, and
@@ -117,7 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same `tikv` keyspace — a rolling upgrade, or a rolling return to 1.0 — during
   which an `add_edge` served by a 1.0 instance, which does not lock its
   endpoint nodes, can commit an edge to the node a `delete_node` removes at the
-  same moment. `delete_node`'s own documentation says so too.
+  same moment. `delete_node`'s own documentation and the guide's *Deleting a
+  node* section say so too.
 - **`get_edge` called itself the only read that returns an edge's properties.**
   Against rocia-db 1.1.0 or later, `neighbor_entries_out` and
   `neighbor_entries_in` with `NeighborOptions::with_include_edges` return them

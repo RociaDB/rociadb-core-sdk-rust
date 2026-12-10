@@ -115,8 +115,7 @@ pub enum RociaDbError {
     /// [`request_timeout`](crate::RociaDbBuilder::request_timeout) or
     /// [`max_file_bytes`](crate::RociaDbBuilder::max_file_bytes), a
     /// [`ClientTlsConfig`](crate::ClientTlsConfig) the endpoint rejects, or an
-    /// OAuth2 HTTP client that cannot be built (on Linux, a system trust store
-    /// holding no CA certificate).
+    /// OAuth2 HTTP client that cannot be built.
     ///
     /// Most of these are caught before anything is dialed, but not all:
     /// [`build`](crate::RociaDbBuilder::build) connects *before* it checks

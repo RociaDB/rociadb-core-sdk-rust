@@ -25,9 +25,13 @@ const BUCKET: &str = "assets";
 /// inside the SDK's five-second refresh margin — the pre-flight refresh fires
 /// with no real-time waiting at all — while the *background* refresh task,
 /// whose cadence is `min(max(expires_in * 2 / 3, 5s), expires_in - 1)` and so
-/// three seconds here, has not yet had a chance to fire. That keeps "exactly
-/// one refresh, and it happened before the call" an exact assertion: with the
-/// 1-2 second lifetime the same scenario could also be built from, the
+/// three seconds here, has not yet had a chance to fire. That keeps "the
+/// call's own pre-flight refreshed, before the call" observable: once
+/// `accept_only_tokens_issued_from_now` has settled the token, the one the
+/// client holds is still inside the margin, so the call can only go out with a
+/// token minted after the settle — by its own pre-flight, unless a background
+/// tick fitted in first. With the 1-2 second lifetime the same scenario could
+/// also be built from, the
 /// background task would tick once a second and every request count would be a
 /// race. The "already expired" and coalescing cases are covered without a
 /// clock at all by the unit tests of `TokenManager::ensure_fresh`.
@@ -553,9 +557,8 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_chunked_opens_th
         .expect("the pre-flight refresh must let the upload through on the first attempt");
 
     assert!(
-        idp.requests() >= 2,
-        "the nearly expired token must have been refreshed, got {} requests",
-        idp.requests()
+        idp.issued_tokens().len() > issued,
+        "the upload's pre-flight must have refreshed"
     );
     let upload = server.only_call("Upload");
     assert!(
@@ -595,9 +598,8 @@ async fn a_nearly_expired_token_is_refreshed_before_upload_file_stream_opens_the
         .expect("the pre-flight refresh must let the raw upload through too");
 
     assert!(
-        idp.requests() >= 2,
-        "the nearly expired token must have been refreshed, got {} requests",
-        idp.requests()
+        idp.issued_tokens().len() > issued,
+        "the upload's pre-flight must have refreshed"
     );
     assert!(
         token_number(server.only_call("Upload").authorization.as_deref()) > issued,

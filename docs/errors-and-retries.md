@@ -13,7 +13,7 @@ to stay forward-compatible. Every variant implements `std::error::Error`, so
 | Variant | Raised when |
 | ------- | ----------- |
 | `Status { operation, status }` | a gRPC call returned a non-OK status; carries the raw `tonic::Status`, so nothing is lost compared with calling the generated client directly |
-| `Config { message, source }` | the client is misconfigured, detected by `RociaDbBuilder` before any connection is attempted — except a missing `AUTH_*` value, a zero `request_timeout` or an OAuth2 HTTP client that cannot be built (on Linux, a system trust store holding no CA certificate), which `build()` only checks once it has connected |
+| `Config { message, source }` | the client is misconfigured, detected by `RociaDbBuilder` before any connection is attempted — except a missing `AUTH_*` value, a zero `request_timeout` or an OAuth2 HTTP client that cannot be built, which `build()` only checks once it has connected |
 | `Connection { message, source }` | a genuine dial or transport failure: DNS, a refused or reset connection, a connect timeout, a TLS handshake |
 | `Auth { message, source }` | obtaining or refreshing the upstream token failed |
 | `Encode { context, source }` | a value could not be serialized to JSON before being sent |
@@ -178,7 +178,10 @@ length too large" message. A large write points at the request, which only a
 smaller request fixes; a large read points at the response, which
 `max_decoding_message_size` fixes; a `query_documents` with a large filter can
 be either. The message names the limit it applied: when that is not the
-client's ceiling, the server refused the request. Anything branching on
+client's ceiling, the server refused the request. The two can be equal —
+rocia-db 1.0 at its default limits applies exactly 4 MiB, the client's default
+— and then the size the message found is what tells: the size of the request
+the call sent means the server. Anything branching on
 `reason()` has to handle `None`, which is the second reason to prefer `code()`
 for control flow.
 
